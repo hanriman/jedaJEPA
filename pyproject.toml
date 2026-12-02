@@ -51,6 +51,15 @@ train = [
     "matplotlib",
 ]
 
+pusht = [
+    "pygame",
+    "pymunk",
+    "shapely",
+    "opencv-python",
+    "imageio",
+    "huggingface_hub",
+]
+
 env = [
     "mujoco==3.14.0",  # mujoco versions change episode outcomes (Cube, AntMaze)
     "dm_control==1.0.47",
@@ -104,3 +113,7 @@ quote-style = "single"
 
 [tool.coverage.run]
 omit = ["stable_worldmodel/envs/*"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "h_jepa"]
+testpaths = ["tests"]

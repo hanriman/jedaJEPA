@@ -38,3 +38,13 @@ h_jepa/unit_tests/
 
 # previous README, kept for local reference
 /README_old.md
+
+# JedaJEPA local data, checkpoints, and logs
+ckpts/
+*.log
+*.h5
+*.ckpt
+tmp/
+.pytest_cache/
+.ruff_cache/
+
