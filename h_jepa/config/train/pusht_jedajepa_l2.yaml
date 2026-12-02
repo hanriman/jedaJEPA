@@ -1,0 +1,40 @@
+# @package _global_
+# Push-T: JedaJEPA with 2 levels (elastic Delta_2 in {2, 3, 4}, T_1^max = 13, slots = (13, 4)).
+defaults:
+- pusht_hjepa_l2
+- _self_
+
+output_model_name: pusht_jedajepa_l2
+
+data:
+  dataset:
+    variable_length: true
+    min_valid_frames: 4
+    max_level1_frames: 13
+
+trainer:
+  precision: auto
+
+loader:
+  global_batch_size: 128
+
+optimizer:
+  warmup_ratio: 0.01
+
+planning_eval:
+  config_name: pusht_jedajepa_l2
+
+elastic:
+  enabled: true
+  eta_target: 0.7
+  eta_warmup_start: 1000
+  eta_warmup_end: 2500
+  tau_surp: 0.5
+  surprise_mode: slow
+  ema_decay: 0.99
+  duration_weighted_mse: auto
+  levels:
+    level2:
+      delta_min: 2
+      delta_max: 4
+      num_slots: 4
