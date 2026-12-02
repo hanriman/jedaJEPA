@@ -135,8 +135,8 @@ class HJEPA(nn.Module):
 				output[output_key] = value.index_select(1, indices)
 
 	def _draw_crop_start(self, seq_len: int, target_len: int, device) -> int:
-		"""Uniformly draw the start of a target_len crop of a seq_len sequence."""
-		return torch.randint(0, seq_len - target_len + 1, (), device=device).item()
+		"""Uniformly draw the start of a target_len crop of a seq_len sequence on CPU."""
+		return int(torch.randint(0, seq_len - target_len + 1, ()).item())
 
 	def _level_geometry(self, level: int) -> tuple[int, int]:
 		"""(stride, window_size) with which this level chunks the level below."""

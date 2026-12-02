@@ -2,11 +2,14 @@ import os
 
 os.environ['MUJOCO_GL'] = 'egl'
 
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
+import uuid
 
 import hydra
 import lightning as pl
+from lightning.pytorch.strategies import DDPStrategy
 import stable_pretraining as spt
 import stable_worldmodel as swm
 import torch
@@ -30,13 +33,77 @@ from data import (
     save_normalizer_artifact,
 )
 
-# uuid
-import uuid
-from datetime import datetime
-
-
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+def _is_rank_zero() -> bool:
+    for var in ("RANK", "SLURM_PROCID", "LOCAL_RANK"):
+        val = os.environ.get(var)
+        if val is not None:
+            try:
+                return int(val) == 0
+            except ValueError:
+                pass
+    return True
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def detect_runtime_precision(requested_precision, accelerator: str = "gpu") -> str:
+    """Auto-adapt precision across Ampere+ (bf16-mixed), Turing/Pascal (16-mixed), and CPU (32-true)."""
+    req = str(requested_precision or "auto").strip().lower()
+    if str(accelerator).lower() == "cpu" or not torch.cuda.is_available():
+        if req in ("auto", "bf16", "bf16-mixed", "16", "16-mixed"):
+            return "32-true"
+        return str(requested_precision)
+
+    native_bf16 = (
+        torch.cuda.get_device_capability(0)[0] >= 8
+        and torch.cuda.is_bf16_supported(including_emulation=False)
+    )
+    if req == "auto":
+        return "bf16-mixed" if native_bf16 else "16-mixed"
+    if req in ("bf16", "bf16-mixed") and not native_bf16:
+        logging.warning(
+            f"GPU does not support native bf16; adapting precision '{requested_precision}' -> '16-mixed'."
+        )
+        return "16-mixed"
+    return str(requested_precision)
+
+
+def _resolve_device_count(devices, accelerator: str) -> int:
+    if str(accelerator).lower() == "cpu" or not torch.cuda.is_available():
+        return 1 if devices in ("auto", None) else max(1, int(devices) if isinstance(devices, int) else len(devices))
+    if devices in ("auto", None):
+        return max(1, torch.cuda.device_count())
+    if isinstance(devices, int):
+        return max(1, devices)
+    if isinstance(devices, str) and devices.isdigit():
+        return max(1, int(devices))
+    try:
+        return max(1, len(devices))
+    except TypeError:
+        return 1
+
+
+def _sanitize_loader_kwargs(loader_cfg: dict, *, is_val: bool = False) -> dict:
+    cfg = dict(loader_cfg)
+    cfg.pop("global_batch_size", None)
+    num_workers = int(cfg.get("num_workers", 0))
+    if num_workers <= 0:
+        cfg["persistent_workers"] = False
+        cfg.pop("prefetch_factor", None)
+    elif is_val:
+        cfg["persistent_workers"] = False
+        if "prefetch_factor" in cfg and cfg["prefetch_factor"] is not None:
+            cfg["prefetch_factor"] = min(2, int(cfg["prefetch_factor"]))
+    return cfg
 
 
 class GradClipModule(spt.Module):
@@ -182,13 +249,34 @@ def run(cfg):
     train_dataset.transform = transform
     val_dataset.transform = transform
 
+    trainer_cfg = OmegaConf.to_container(cfg.trainer, resolve=True)
+    accelerator = str(trainer_cfg.get("accelerator", "gpu"))
+    if accelerator == "gpu" and not torch.cuda.is_available():
+        accelerator = "cpu"
+        trainer_cfg["accelerator"] = "cpu"
+    trainer_cfg["precision"] = detect_runtime_precision(
+        trainer_cfg.get("precision", "auto"), accelerator=accelerator
+    )
+    actual_devices = _resolve_device_count(trainer_cfg.get("devices", "auto"), accelerator)
+
+    train_loader_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
+    global_bs = train_loader_cfg.pop("global_batch_size", None)
+    if global_bs is not None:
+        global_bs = int(global_bs)
+        if global_bs % actual_devices != 0:
+            raise ValueError(
+                f"global_batch_size={global_bs} is not divisible by actual_devices={actual_devices}"
+            )
+        train_loader_cfg["batch_size"] = global_bs // actual_devices
+    train_loader_cfg = _sanitize_loader_kwargs(train_loader_cfg, is_val=False)
+
     rnd_gen = torch.Generator().manual_seed(cfg.seed)
     train = DataLoader(
         train_dataset,
-        **cfg.loader,
+        **train_loader_cfg,
         generator=rnd_gen,
     )
-    val_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
+    val_cfg = _sanitize_loader_kwargs(train_loader_cfg, is_val=True)
     val_cfg["shuffle"] = True
     val_cfg["drop_last"] = False
     val = DataLoader(val_dataset, **val_cfg)
@@ -221,12 +309,13 @@ def run(cfg):
                 module,
             )
 
+    scheduler_interval = "step" if warmup_ratio is not None else "epoch"
     for model_name in models.keys():
         optimizers[f"{model_name}_opt"] = {
             "modules": str(model_name),
             "optimizer": hjepa_optimizer,
             "scheduler": scheduler,
-            "interval": "epoch",
+            "interval": scheduler_interval,
         }
 
     data_module = spt.data.DataModule(train=train, val=val)
@@ -268,10 +357,10 @@ def run(cfg):
         logger = CSVLogger(save_dir=str(run_dir), name="lightning_logs")
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    with open(run_dir / "config.yaml", "w") as f:
-        OmegaConf.save(cfg, f)
-    normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
-    logging.info(f"Saved training normalizer artifact to {normalizer_path}")
+    if _is_rank_zero():
+        _atomic_write_text(run_dir / "config.yaml", OmegaConf.to_yaml(cfg))
+        normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
+        logging.info(f"Saved training normalizer artifact to {normalizer_path}")
 
     lr_callback = pl.pytorch.callbacks.LearningRateMonitor(logging_interval="step")
     object_dump_callback = ModelObjectCallBack(
@@ -306,10 +395,21 @@ def run(cfg):
     resume_file = run_dir / "lightning_resume" / "last.ckpt"
     resume_every = cfg.get("resume_every_n_steps", 2000)
     resume_callbacks = [ResumeCheckpoint(resume_file, resume_every)] if resume_every else []
-    spt.set(requeue_checkpoint=not resume_every)  # lightning_resume/ already holds the full state
+    spt.set(requeue_checkpoint=bool(os.environ.get("SLURM_JOB_ID")) and not resume_every)
+
+    ddp_timeout_sec = cfg.get("ddp_timeout_sec", None)
+    if (
+        ddp_timeout_sec is not None
+        and str(trainer_cfg.get("strategy", "")).lower() == "ddp"
+        and actual_devices > 1
+    ):
+        trainer_cfg["strategy"] = DDPStrategy(
+            timeout=timedelta(seconds=int(ddp_timeout_sec)),
+            find_unused_parameters=False,
+        )
 
     trainer = pl.Trainer(
-        **cfg.trainer,
+        **trainer_cfg,
         callbacks=[
         *resume_callbacks,
         debug_cleanup_callback,

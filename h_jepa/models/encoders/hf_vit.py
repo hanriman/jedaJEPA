@@ -1,3 +1,4 @@
+import torch
 from torch import nn
 from transformers import ViTConfig, ViTModel
 
@@ -11,11 +12,40 @@ VIT_SIZE_CONFIGS = {
 }
 
 
+def should_enable_vit_grad_checkpointing(
+    mode: bool | str = "auto",
+    *,
+    max_level1_frames: int = 4,
+) -> bool:
+    """Resolve level1.encoder.grad_checkpointing: auto | true | false."""
+    if isinstance(mode, bool):
+        return mode
+    mode_str = str(mode).strip().lower()
+    if mode_str in ("true", "1", "yes", "on"):
+        return True
+    if mode_str in ("false", "0", "no", "off"):
+        return False
+    if mode_str != "auto":
+        raise ValueError(
+            f"Unsupported grad_checkpointing mode {mode!r}; expected auto|true|false."
+        )
+    if not torch.cuda.is_available():
+        return False
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    if vram_gb < 24.0:
+        return True
+    if vram_gb < 40.0 and int(max_level1_frames) >= 25:
+        return True
+    return False
+
+
 def create_hf_vit(
     size: str = "tiny",
     patch_size: int = 16,
     image_size: int = 224,
-    use_mask_token: bool = True,
+    use_mask_token: bool = False,
+    grad_checkpointing: bool | str = False,
+    max_level1_frames: int = 4,
     **kwargs,
 ) -> nn.Module:
     if size not in VIT_SIZE_CONFIGS:
@@ -37,4 +67,10 @@ def create_hf_vit(
     )
 
     model.config.interpolate_pos_encoding = True
+    if should_enable_vit_grad_checkpointing(
+        grad_checkpointing, max_level1_frames=max_level1_frames
+    ):
+        model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
     return model

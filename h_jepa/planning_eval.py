@@ -92,7 +92,9 @@ def get_dataset(cfg, dataset_name):
 
 def save_eval_config(results_dir: Path, cfg: DictConfig) -> Path:
     config_path = results_dir / "eval_config.yaml"
-    config_path.write_text(OmegaConf.to_yaml(cfg, resolve=True))
+    tmp_path = config_path.with_name(f".{config_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(OmegaConf.to_yaml(cfg, resolve=True))
+    os.replace(tmp_path, config_path)
     return config_path
 
 
@@ -185,7 +187,8 @@ def load_model(cfg: DictConfig, model=None):
         else:
             model = swm.policy.AutoCostModel(cfg.policy)
 
-        model = model.to("cuda")
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = model.to(device)
     elif not _is_hierarchical_solver(cfg):
         selected_model = next((m for m in model.modules() if hasattr(m, "get_cost")), None)
         if selected_model is None:
@@ -345,8 +348,18 @@ def _run_chunked_eval(
         s: chunk_dir / f"tasks_{s:03d}-{min(s + chunk_size, n):03d}.json" for s in range(0, n, chunk_size)
     }
 
+    num_shards = max(1, int(cfg.eval.get("num_shards", 1)))
+    shard_idx = int(cfg.eval.get("shard_idx", 0))
+    if shard_idx < 0 or shard_idx >= num_shards:
+        raise ValueError(
+            f"Invalid eval shard_idx={shard_idx} for num_shards={num_shards}"
+        )
+
+    chunk_items = list(chunk_paths.items())
     policy, gens = None, []
-    for start, path in chunk_paths.items():
+    for chunk_order, (start, path) in enumerate(chunk_items):
+        if chunk_order % num_shards != shard_idx:
+            continue
         if path.exists():
             continue
         end = min(start + chunk_size, n)
@@ -383,10 +396,24 @@ def _run_chunked_eval(
         finally:
             world.close()
         metrics["solve_records"] = pop_solve_records(getattr(policy, "solver", None))
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(_serialize_metrics(metrics)))
         os.replace(tmp, path)  # atomic: a preemption never leaves a partial chunk file
         print(f"tasks {start}-{end}: success_rate {metrics['success_rate']:.1f}")
+
+    missing_chunks = [p for p in chunk_paths.values() if not p.exists()]
+    if missing_chunks:
+        completed = len(chunk_paths) - len(missing_chunks)
+        print(
+            f"Shard {shard_idx}/{num_shards} finished ({completed}/{len(chunk_paths)} chunks ready); "
+            "skipping final aggregation until all shards complete."
+        )
+        return {
+            "shard_idx": shard_idx,
+            "num_shards": num_shards,
+            "completed_chunks": completed,
+            "total_chunks": len(chunk_paths),
+        }
 
     chunks = [json.loads(p.read_text()) for p in chunk_paths.values()]
     successes = np.concatenate([np.asarray(c["episode_successes"], dtype=bool) for c in chunks])
@@ -407,11 +434,17 @@ def _run_chunked_eval(
         "evaluation_time": sum(c["evaluation_time"] for c in chunks),
         "chunk_size": chunk_size,
     }
-    (results_dir / "metrics.yaml").write_text(OmegaConf.to_yaml(metrics_to_save))
+    metrics_path = results_dir / "metrics.yaml"
+    tmp_metrics = metrics_path.with_name(f".{metrics_path.name}.{os.getpid()}.tmp")
+    tmp_metrics.write_text(OmegaConf.to_yaml(metrics_to_save))
+    os.replace(tmp_metrics, metrics_path)
     print(metrics_to_save)
     solve_records = [r for c in chunks for r in c["solve_records"]]
     if solve_records:
-        (results_dir / "planning_compute.json").write_text(json.dumps(solve_records))
+        compute_path = results_dir / "planning_compute.json"
+        tmp_compute = compute_path.with_name(f".{compute_path.name}.{os.getpid()}.tmp")
+        tmp_compute.write_text(json.dumps(solve_records))
+        os.replace(tmp_compute, compute_path)
     return metrics_to_save
 
 

@@ -1,5 +1,77 @@
 import torch
+from loguru import logger as logging
 from torch.nn import functional as F
+
+from loss import rankme_effective_rank
+
+
+def _should_log_erank(module, stage: str) -> bool:
+    """Throttle SVD effective-rank computation during fit to log steps."""
+    if stage != "fit":
+        return True
+    trainer = getattr(module, "_trainer", None)
+    if trainer is None:
+        return True
+    step = int(getattr(trainer, "global_step", 0))
+    log_every = max(1, int(getattr(trainer, "log_every_n_steps", 50)))
+    if step == 0 or (step + 1) % log_every == 0:
+        return True
+    try:
+        num_batches = trainer.num_training_batches
+        batch_idx = trainer.fit_loop.batch_idx
+        if isinstance(num_batches, int) and num_batches > 0 and batch_idx + 1 >= num_batches:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _compute_level_erank_min(
+    emb: torch.Tensor,
+    valid_state: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute min over timesteps of uncentered RankMe effective rank."""
+    T = emb.size(1)
+    eranks = []
+    for t in range(T):
+        z_t = emb[:, t]
+        if valid_state is not None:
+            m_t = valid_state[:, t].bool()
+            if not m_t.any():
+                continue
+            z_t = z_t[m_t]
+        eranks.append(rankme_effective_rank(z_t, center=False))
+    if not eranks:
+        return emb.new_tensor(0.0, dtype=torch.float32)
+    return torch.stack(eranks).min()
+
+
+def _is_fp16_mixed_fit(module, stage: str, cfg) -> bool:
+    if stage != "fit":
+        return False
+    trainer = getattr(module, "_trainer", None)
+    precision = getattr(trainer, "precision", None) if trainer is not None else None
+    if precision is None and cfg is not None and "trainer" in cfg:
+        precision = cfg.trainer.get("precision", "")
+    prec_str = str(precision or "").lower()
+    return ("16" in prec_str) and ("bf16" not in prec_str)
+
+
+def _infer_max_level1_frames(cfg) -> int:
+    dataset_cfg = cfg.get("data", {}).get("dataset", {}) if hasattr(cfg, "get") else {}
+    explicit = dataset_cfg.get("max_level1_frames", None) if hasattr(dataset_cfg, "get") else None
+    if explicit is not None:
+        return int(explicit)
+    num_levels = int(cfg.num_levels)
+    req = int(cfg[f"level{num_levels}"].wm.history_size) + int(
+        cfg[f"level{num_levels}"].wm.get("rollout_n", 1)
+    )
+    for lvl in range(num_levels, 1, -1):
+        lvl_cfg = cfg[f"level{lvl}"]
+        stride = int(lvl_cfg.get("stride", 2))
+        window = int(lvl_cfg.get("window_size", 1))
+        req = (req - 1) * stride + window
+    return req
 
 
 def _loss_components(loss_cfg):
@@ -57,6 +129,9 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     normalize_batch(batch)
 
     output = self.model.encode_hierarchical(batch)
+    log_erank = _should_log_erank(self, stage)
+    allow_fp16_nonfinite = _is_fp16_mixed_fit(self, stage, cfg)
+    has_nonfinite = False
 
     total_loss = None
     for level in range(1, int(cfg.num_levels) + 1):
@@ -96,6 +171,10 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             output[f"dim_std_loss{level_suffix}"] = tgt_emb.std()
             output[f"dim_min_loss{level_suffix}"] = tgt_emb.min()
             output[f"dim_max_loss{level_suffix}"] = tgt_emb.max()
+            if log_erank:
+                output[f"erank_min{level_suffix}"] = _compute_level_erank_min(
+                    emb, output.get(f"valid_state_{level}")
+                )
 
         level_loss = None
         for component, component_cfg in _loss_components(level_cfg.loss).items():
@@ -167,14 +246,34 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         if level_loss is None:
             continue
         output[f"loss{level_suffix}"] = level_loss
-        if level_loss.isnan():
-            raise ValueError(f"NaN loss encountered at level {level}!")
+        if not torch.isfinite(level_loss):
+            has_nonfinite = True
+            if not allow_fp16_nonfinite:
+                raise ValueError(f"Non-finite loss encountered at level {level}!")
         total_loss = level_loss if total_loss is None else total_loss + level_loss
+
+    if has_nonfinite or (total_loss is not None and not torch.isfinite(total_loss)):
+        streak = int(getattr(self, "_nonfinite_streak", 0)) + 1
+        self._nonfinite_streak = streak
+        if not allow_fp16_nonfinite or streak >= 5:
+            raise ValueError(
+                f"Non-finite loss encountered (consecutive streak={streak})!"
+            )
+        logging.warning(
+            f"Transient non-finite loss under 16-mixed fit (streak={streak}/5); "
+            "deferring to GradScaler backoff."
+        )
+    else:
+        self._nonfinite_streak = 0
 
     output["loss"] = total_loss
 
-    losses_dict = {f"{stage}/{k}": v.detach() for k, v in output.items() if "loss" in k}
-    self.log_dict(losses_dict, on_step=True, sync_dist=True)
+    metrics_dict = {
+        f"{stage}/{k}": v.detach()
+        for k, v in output.items()
+        if ("loss" in k or k.startswith("erank_min")) and torch.is_tensor(v)
+    }
+    self.log_dict(metrics_dict, on_step=True, sync_dist=(stage != "fit"))
 
     return output
 
@@ -192,6 +291,7 @@ def create_world_model(cfg):
     embed_dims = {}
     pixel_embed_dims = {}
     proprio_embed_dims = {}
+    max_level1_frames = _infer_max_level1_frames(cfg)
 
     for level in range(1, int(cfg.num_levels) + 1):
         level_cfg = cfg[f"level{level}"]
@@ -207,6 +307,7 @@ def create_world_model(cfg):
                 dict(pixel_spec["encoder"]),
                 default_patch_size=cfg.patch_size,
                 default_image_size=cfg.img_size,
+                max_level1_frames=max_level1_frames,
             )
             pixel_output_dim = int(pixel_spec["projector"].get("output_dim", hidden_dim))
             pixel_encoder = ProjectedEncoder(
@@ -257,6 +358,7 @@ def create_world_model(cfg):
                 encoder_cfg,
                 default_patch_size=cfg.patch_size,
                 default_image_size=cfg.img_size,
+                max_level1_frames=max_level1_frames,
             )
             embed_dim = int(level_cfg.wm.get("embed_dim", hidden_dim))
             encoder = ProjectedEncoder(

@@ -102,6 +102,8 @@ level1:
       encoder:
         type: vit
         scale: tiny
+        use_mask_token: false
+        grad_checkpointing: auto
       projector:
         type: mlp
         output_dim: 256

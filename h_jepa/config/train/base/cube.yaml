@@ -125,6 +125,8 @@ level1:
   encoder:
     type: vit
     scale: ${encoder_scale}
+    use_mask_token: false
+    grad_checkpointing: auto
     projector:
       type: mlp
   predictor:

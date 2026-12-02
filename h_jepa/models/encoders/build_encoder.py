@@ -15,6 +15,7 @@ def build_encoder(
     *,
     default_patch_size: int | None = None,
     default_image_size: int | None = None,
+    max_level1_frames: int = 4,
 ):
     """Build an encoder from levelN.encoder config.
 
@@ -49,6 +50,7 @@ def build_encoder(
         if "image_size" not in encoder_kwargs and default_image_size is not None:
             encoder_kwargs["image_size"] = default_image_size
 
+        encoder_kwargs.setdefault("max_level1_frames", int(max_level1_frames))
         encoder = create_hf_vit(**encoder_kwargs)
         hidden_dim = int(encoder.config.hidden_size)
         return encoder, hidden_dim
