@@ -1,6 +1,7 @@
 
 """Hierarchical planner: one gradient solver per level of a hierarchical world model, planned top-down."""
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -18,8 +19,100 @@ from stable_worldmodel.solver.solver import (
 )
 
 
+def build_elastic_schedule_pool(
+    *,
+    num_samples: int,
+    base_horizon: int,
+    delta_min: int,
+    delta_max: int,
+    remaining_budget: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Build the M=8 canonical elastic duration-schedule pool partitioned evenly
+    across `num_samples` candidates, with budget-aware prefix truncation.
+
+    Returns (delta_schedule (S, H_max), schedule_len (S,)) or None if
+    `remaining_budget < delta_min` (signaling level skip).
+    """
+    delta_min = int(delta_min)
+    delta_max = int(delta_max)
+    remaining_budget = int(remaining_budget)
+    base_horizon = max(1, int(base_horizon))
+    num_samples = max(1, int(num_samples))
+
+    if remaining_budget < delta_min:
+        return None
+
+    if delta_min == 1:
+        templates = [
+            [1, 1, 1, 1],
+            [2, 2, 2, 2],
+            [4, 4, 4, 4],
+            [1, 1, 4, 4],
+            [1, 2, 4, 4],
+            [4, 4, 1, 1],
+            [4, 2, 1, 1],
+            [2, 1, 3, 4],
+        ]
+    else:
+        templates = [
+            [2, 2, 2, 2],
+            [3, 3, 3, 3],
+            [4, 4, 4, 4],
+            [2, 2, 4, 4],
+            [2, 3, 4, 4],
+            [4, 4, 2, 2],
+            [4, 3, 2, 2],
+            [3, 2, 3, 4],
+        ]
+
+    # Clamp to [delta_min, delta_max] and adapt length to base_horizon.
+    adapted_schedules: list[list[int]] = []
+    truncated_lens: list[int] = []
+    for tmpl in templates:
+        clamped = [max(delta_min, min(delta_max, d)) for d in tmpl]
+        if base_horizon <= len(clamped):
+            sched = clamped[:base_horizon]
+        else:
+            # Stretch smoothly while preserving coarse/fine phase structure.
+            sched = [
+                clamped[min(len(clamped) - 1, (k * len(clamped)) // base_horizon)]
+                for k in range(base_horizon)
+            ]
+
+        # Budget-aware prefix truncation: longest prefix with sum <= remaining_budget,
+        # retaining at least H_m = 1 whenever remaining_budget >= delta_min.
+        cum = 0
+        h_m = 0
+        for d in sched:
+            if cum + d <= remaining_budget:
+                cum += d
+                h_m += 1
+            else:
+                break
+        if h_m == 0:
+            sched[0] = max(delta_min, min(delta_max, remaining_budget))
+            h_m = 1
+
+        adapted_schedules.append(sched[:h_m])
+        truncated_lens.append(h_m)
+
+    h_max = max(truncated_lens)
+    pool_deltas = torch.full((len(templates), h_max), delta_min, dtype=torch.long)
+    pool_lens = torch.tensor(truncated_lens, dtype=torch.long)
+    for m, sched in enumerate(adapted_schedules):
+        pool_deltas[m, : len(sched)] = torch.tensor(sched, dtype=torch.long)
+
+    # Partition num_samples evenly across the M=8 schedules (zero extra FLOPs).
+    assign = torch.arange(num_samples, dtype=torch.long) % len(templates)
+    delta_schedule = pool_deltas[assign]  # (S, h_max)
+    schedule_len = pool_lens[assign]      # (S,)
+    return delta_schedule, schedule_len
+
+
 def build_hierarchical_solver(cfg: Any, model: Any) -> "HierarchicalSolver":
     """Build one GradientSolver per level from cfg.solver.solvers.levelN."""
+    from omegaconf import OmegaConf
+
     level_models = [model.get_level(level) for level in range(1, model.num_levels + 1)]
     level_solvers = {}
     for level, level_model in enumerate(level_models, start=1):
@@ -31,7 +124,24 @@ def build_hierarchical_solver(cfg: Any, model: Any) -> "HierarchicalSolver":
             cfg.solver.solvers[f'level{level}'], model=adapted_model
         )
 
-    return HierarchicalSolver(level_solvers=level_solvers, level_models=level_models)
+    elastic_plan_raw = cfg.get("elastic_plan", None) if hasattr(cfg, "get") else None
+    if elastic_plan_raw is not None:
+        elastic_plan_cfg = (
+            OmegaConf.to_container(elastic_plan_raw, resolve=True)
+            if OmegaConf.is_config(elastic_plan_raw)
+            else dict(elastic_plan_raw)
+        )
+    else:
+        elastic_plan_cfg = {}
+
+    if "enabled" not in elastic_plan_cfg:
+        elastic_plan_cfg["enabled"] = bool(getattr(model, "elastic_enabled", False))
+
+    return HierarchicalSolver(
+        level_solvers=level_solvers,
+        level_models=level_models,
+        elastic_plan_cfg=elastic_plan_cfg,
+    )
 
 
 class HierarchicalSolver:
@@ -46,19 +156,58 @@ class HierarchicalSolver:
         self,
         level_solvers: Mapping[int, Any],
         level_models: list[Any],
+        elastic_plan_cfg: dict | None = None,
     ) -> None:
         self.level_solvers = dict(level_solvers)
         self.level_models = level_models
+        self.elastic_plan_cfg = dict(elastic_plan_cfg) if elastic_plan_cfg is not None else {}
+        self.elastic_enabled = bool(self.elastic_plan_cfg.get("enabled", False))
 
         self._n_envs: int | None = None
         self._action_dim: int | None = None
         self._config: Any = None
+
+        # Offline-calibrated surprise statistics for async replanning (zero test leakage).
+        self.mu_u2: float = float(self.elastic_plan_cfg.get("mu_u2", 0.0))
+        self.sigma_u2: float = max(float(self.elastic_plan_cfg.get("sigma_u2", 1.0)), 1e-6)
+        self.kappa: float = float(self.elastic_plan_cfg.get("kappa", 2.0))
+        self.surprise_mode: str = str(self.elastic_plan_cfg.get("surprise_mode", "slow")).lower()
+
+        # Per-episode async replanning state & telemetry.
+        self.replan_records: list[dict[str, Any]] = []
+        self._reset_async_state()
+
+    def set_surprise_stats(
+        self,
+        mu_u2: float,
+        sigma_u2: float,
+        surprise_mode: str | None = None,
+    ) -> None:
+        self.mu_u2 = float(mu_u2)
+        self.sigma_u2 = max(float(sigma_u2), 1e-6)
+        if surprise_mode is not None:
+            self.surprise_mode = str(surprise_mode).lower()
+
+    def _reset_async_state(self) -> None:
+        self._active_delta0: int | None = None
+        self._elapsed_e: int = 0
+        self._cached_subgoal_z2: torch.Tensor | None = None
+        self._cached_subgoal_a2: torch.Tensor | None = None
+        self._cached_upper_anchored: bool = False
+        self._prefix_l1_actions: list[torch.Tensor] = []
+        self._l1_emb_history: list[torch.Tensor] = []
+        self._l1_act_history: list[torch.Tensor] = []
+
+    def reset(self) -> None:
+        """Reset closed-loop async replanning state between episodes."""
+        self._reset_async_state()
 
     def configure(self, *, action_space: gym.Space, n_envs: int, config: Any) -> None:
         """Configure all child solvers with shared environment settings."""
         self._n_envs = n_envs
         self._config = config
         self._action_dim = int(np.prod(action_space.shape[1:]))
+        self._reset_async_state()
 
         for level in sorted(self.level_solvers):
             self.level_solvers[level].configure(
@@ -87,6 +236,262 @@ class HierarchicalSolver:
         """Make solver callable, forwarding to solve()."""
         return self.solve(*args, **kwargs)
 
+    @torch.no_grad()
+    def _compute_online_surprise(self, current_z1: torch.Tensor) -> float:
+        """Compute online slow-space surprise u_t^(2) = ||E^(2)(z_t^(1)) - E^(2)(z_hat_t^(1))||_2
+        from the rolling Level-1 history against the newly observed z_t^(1)."""
+        if not self._l1_emb_history or not self._l1_act_history or len(self.level_models) < 2:
+            return 0.0
+
+        jepa1 = self.level_models[0]
+        jepa2 = self.level_models[1]
+        c1 = int(getattr(jepa1, "predictor_history_size", 3))
+        z_hist = torch.cat(self._l1_emb_history[-c1:], dim=1)  # (B, <=c1, D1)
+        a_hist = torch.cat(self._l1_act_history[-c1:], dim=1)  # (B, <=c1, A1)
+        a_emb = jepa1.action_embed(a_hist.to(z_hist.device))
+        z_hat = jepa1.predict(z_hist, a_emb)[:, -1:]  # (B, 1, D1)
+
+        if self.surprise_mode == "raw":
+            u = (current_z1.float() - z_hat.float()).norm(p=2, dim=-1)
+            return float(u.max().item())
+
+        e_true = jepa2.encoder.encode_info({"embed_1": current_z1}, key="embed_1")["embed"]
+        e_hat = jepa2.encoder.encode_info({"embed_1": z_hat}, key="embed_1")["embed"]
+        u = (e_true.float() - e_hat.float()).norm(p=2, dim=-1)
+        return float(u.max().item())
+
+    def _surprise_triggers_replan(self, u_t: float) -> bool:
+        if math.isinf(self.kappa):
+            return self.kappa < 0.0
+        threshold = self.mu_u2 + self.kappa * self.sigma_u2
+        return float(u_t) > threshold
+
+    def _solve_elastic(
+        self,
+        info_dict: dict,
+        steps_taken: int,
+        eval_budget: int,
+    ) -> dict:
+        """Elastic hierarchical planning with M=8 parallel schedules, exact-integer
+        handoff, budget-aware prefix truncation, and surprise-triggered async replanning."""
+        obs_embeddings = self._encode_all_levels(info_dict=info_dict, key='pixels')
+        goal_embeddings = self._encode_all_levels(info_dict=info_dict, key='goal')
+
+        action_block = max(1, int(self._level_plan_config(1).action_block))
+        rem_env_steps = max(1, int(eval_budget) - int(steps_taken))
+        rem_l1_blocks = max(1, math.ceil(rem_env_steps / action_block))
+
+        if int(steps_taken) == 0:
+            self._reset_async_state()
+
+        # Online surprise check when holding an active upper subgoal.
+        if "injected_surprise" in info_dict and info_dict["injected_surprise"] is not None:
+            online_u = float(info_dict["injected_surprise"])
+        elif self._l1_emb_history:
+            online_u = self._compute_online_surprise(obs_embeddings['embed_1'])
+        else:
+            online_u = 0.0
+
+        do_upper_replan = True
+        replan_reason = "initial"
+        if self._active_delta0 is not None and self._cached_subgoal_z2 is not None:
+            self._elapsed_e += 1
+            if self._elapsed_e >= self._active_delta0:
+                do_upper_replan = True
+                replan_reason = "scheduled"
+            elif self._surprise_triggers_replan(online_u):
+                do_upper_replan = True
+                replan_reason = "surprise"
+            else:
+                do_upper_replan = False
+                replan_reason = "hold"
+
+        selected_deltas: dict[int, int] = {}
+        skipped_levels: list[int] = []
+
+        if do_upper_replan:
+            self._elapsed_e = 0
+            self._prefix_l1_actions = []
+            subgoal_latents = None
+            subgoal_actions = None
+            skipped_goal_level = None
+            upper_anchored = True
+            handed_delta: int | None = None
+
+            highest_level = len(self.level_models)
+            for level in range(highest_level, 1, -1):
+                level_cfg = self._level_plan_config(level)
+                jepa_l = self.level_models[level - 1]
+                d_min = int(getattr(jepa_l, "delta_min", None) or getattr(jepa_l, "temporal_stride", 2))
+                d_max = int(getattr(jepa_l, "delta_max", None) or max(d_min, 4 if level == 2 else 3))
+
+                # Remaining budget expressed in child (level - 1) units, and horizon cap
+                # handed down from level + 1 (measured in *this* level's steps).
+                scale = 1
+                for lower_lvl in range(2, level):
+                    lj = self.level_models[lower_lvl - 1]
+                    scale *= int(getattr(lj, "delta_min", None) or getattr(lj, "temporal_stride", 2))
+                rem_child_budget = rem_l1_blocks // max(1, scale)
+                this_base_horizon = (
+                    int(handed_delta) if handed_delta is not None else int(level_cfg.horizon)
+                )
+
+                pool = build_elastic_schedule_pool(
+                    num_samples=int(self.level_solvers[level].num_samples),
+                    base_horizon=this_base_horizon,
+                    delta_min=d_min,
+                    delta_max=d_max,
+                    remaining_budget=rem_child_budget,
+                )
+
+                if pool is None:
+                    # Remaining budget < delta_min: skip level using H-JEPA's target-space rule.
+                    skipped_levels.append(level)
+                    skipped_goal_level = (
+                        (skipped_goal_level or level)
+                        if level_cfg.horizon_one_goal_cost_space == 'upper'
+                        else None
+                    )
+                    subgoal_latents = None
+                    subgoal_actions = None
+                    handed_delta = None
+                    continue
+
+                delta_schedule, schedule_len = pool
+                level_info = dict(info_dict)
+                level_info['embed_0'] = obs_embeddings[f'embed_{level}']
+                level_info['action_cost_weight'] = level_cfg.action_cost_weight
+                level_info['delta_schedule'] = delta_schedule
+                level_info['schedule_len'] = schedule_len
+
+                if subgoal_latents is None:
+                    goal_level = skipped_goal_level or level
+                    level_info['goal_embed_0'] = goal_embeddings[f'embed_{goal_level}']
+                    level_info['goal_embed_0_level'] = goal_level
+                    level_info['goal_embed_0_in_upper_space'] = goal_level > level
+                    level_info['dense_upper_goal_projection'] = goal_level > level
+                    this_level_anchored = True
+                else:
+                    level_info['goal_embed_0'] = subgoal_latents
+                    level_info['goal_action'] = subgoal_actions
+                    level_info['goal_embed_0_in_upper_space'] = True
+                    level_info['dense_upper_goal_projection'] = True
+                    level_info['target_delta_t'] = int(handed_delta)
+                    this_level_anchored = False
+
+                result = self.level_solvers[level].solve(
+                    info_dict=level_info,
+                    planning_horizon=int(delta_schedule.shape[-1]),
+                    steps_taken=steps_taken,
+                    eval_budget=eval_budget,
+                )
+
+                win_sched = result['winning_delta_schedule']  # (B, H_max)
+                win_len = result['winning_schedule_len']      # (B,)
+                delta0 = int(win_sched[0, 0].item())
+                delta0 = max(1, min(delta0, rem_child_budget))
+                selected_deltas[level] = delta0
+
+                pred_seq = result['predictions']['predicted_embed_0']  # (B, H_max+1, D)
+                next_goal = pred_seq[:, 1:2].clone()
+                if int(win_len[0].item()) <= 1 and this_level_anchored:
+                    next_goal[:, -1] = goal_embeddings[f'embed_{level}'].squeeze(1)
+                    upper_anchored = True
+                else:
+                    upper_anchored = False
+
+                subgoal_latents = next_goal
+                subgoal_actions = result['actions'][:, 0:1].clone()
+                handed_delta = delta0
+                skipped_goal_level = None
+
+            # Update cached Level-2 subgoal for subsequent async hold checks.
+            if subgoal_latents is not None and handed_delta is not None:
+                self._active_delta0 = int(handed_delta)
+                self._cached_subgoal_z2 = subgoal_latents
+                self._cached_subgoal_a2 = subgoal_actions
+                self._cached_upper_anchored = upper_anchored
+            else:
+                self._active_delta0 = None
+                self._cached_subgoal_z2 = None
+                self._cached_subgoal_a2 = None
+                self._cached_upper_anchored = False
+
+            # Solve Level 1
+            l1_cfg = self._level_plan_config(1)
+            level1_info = dict(info_dict)
+            level1_info['embed_0'] = obs_embeddings['embed_1']
+            level1_info['action_cost_weight'] = l1_cfg.action_cost_weight
+
+            if self._cached_subgoal_z2 is None:
+                goal_level = skipped_goal_level or 1
+                level1_info['goal_embed_0'] = goal_embeddings[f'embed_{goal_level}']
+                level1_info['goal_embed_0_level'] = goal_level
+                level1_info['goal_embed_0_in_upper_space'] = goal_level > 1
+                level1_info['dense_upper_goal_projection'] = goal_level > 1
+                l1_horizon = max(1, min(int(l1_cfg.horizon), rem_l1_blocks))
+            else:
+                level1_info['goal_embed_0'] = self._cached_subgoal_z2
+                level1_info['goal_action'] = self._cached_subgoal_a2
+                level1_info['goal_embed_0_in_upper_space'] = True
+                level1_info['dense_upper_goal_projection'] = True
+                level1_info['target_delta_t'] = int(self._active_delta0)
+                l1_horizon = max(1, min(int(self._active_delta0), rem_l1_blocks))
+        else:
+            # Hold upper subgoal: skip levels L..2 and replan ONLY Level 1 over remaining suffix.
+            l1_cfg = self._level_plan_config(1)
+            level1_info = dict(info_dict)
+            level1_info['embed_0'] = obs_embeddings['embed_1']
+            level1_info['action_cost_weight'] = l1_cfg.action_cost_weight
+            level1_info['goal_embed_0'] = self._cached_subgoal_z2
+            level1_info['goal_action'] = self._cached_subgoal_a2
+            level1_info['goal_embed_0_in_upper_space'] = True
+            level1_info['dense_upper_goal_projection'] = True
+            level1_info['target_delta_t'] = int(self._active_delta0)
+            if self._prefix_l1_actions:
+                level1_info['prefix_actions'] = torch.cat(self._prefix_l1_actions, dim=1)
+            l1_horizon = max(1, min(int(self._active_delta0) - self._elapsed_e, rem_l1_blocks))
+
+        l1_result = self.level_solvers[1].solve(
+            info_dict=level1_info,
+            planning_horizon=l1_horizon,
+            steps_taken=steps_taken,
+            eval_budget=eval_budget,
+        )
+
+        # Update rolling Level-1 observation/action history for online surprise at next step.
+        executed_a1 = l1_result['actions'][:, 0:1].detach().clone()
+        self._prefix_l1_actions.append(executed_a1)
+        self._l1_emb_history.append(obs_embeddings['embed_1'].detach().clone())
+        self._l1_act_history.append(executed_a1)
+        c1 = int(getattr(self.level_models[0], "predictor_history_size", 3))
+        if len(self._l1_emb_history) > c1:
+            self._l1_emb_history = self._l1_emb_history[-c1:]
+            self._l1_act_history = self._l1_act_history[-c1:]
+
+        self.replan_records.append({
+            "steps_taken": int(steps_taken),
+            "eval_budget": int(eval_budget),
+            "rem_l1_blocks": int(rem_l1_blocks),
+            "upper_replanned": bool(do_upper_replan),
+            "replan_reason": replan_reason,
+            "online_surprise": float(online_u),
+            "active_delta0": self._active_delta0,
+            "elapsed_e": int(self._elapsed_e),
+            "l1_horizon": int(l1_horizon),
+            "selected_deltas": {str(k): int(v) for k, v in selected_deltas.items()},
+            "skipped_levels": list(skipped_levels),
+        })
+
+        return {
+            'actions': l1_result['actions'],
+            'upper_replanned': bool(do_upper_replan),
+            'replan_reason': replan_reason,
+            'l1_horizon': int(l1_horizon),
+            'selected_deltas': selected_deltas,
+            'skipped_levels': skipped_levels,
+        }
+
     def solve(
         self,
         info_dict: dict,
@@ -103,6 +508,12 @@ class HierarchicalSolver:
           - the level above planned: its first predicted latent (and macro-action), measured in
             the upper level's space.
         """
+        if self.elastic_enabled:
+            return self._solve_elastic(
+                info_dict=info_dict,
+                steps_taken=steps_taken,
+                eval_budget=eval_budget,
+            )
         subgoal_latents = None
         subgoal_actions = None
         skipped_goal_level = None
@@ -398,8 +809,13 @@ class LevelCostModel(nn.Module):
     def rollout(self, info_dict: dict, action_candidates: torch.Tensor) -> dict:
         return self.model.rollout(info_dict, action_candidates)
 
-    def get_latent_action_queue(self) -> torch.Tensor | None:
+    def get_latent_action_queue(self, delta_t: int | None = None) -> torch.Tensor | None:
         """Forward latent-action queue access to the wrapped level model."""
+        if delta_t is not None:
+            try:
+                return self.model.get_latent_action_queue(delta_t=delta_t)
+            except TypeError:
+                return self.model.get_latent_action_queue()
         return self.model.get_latent_action_queue()
 
     def get_cost(self, info_dict: dict, action_candidates: torch.Tensor) -> torch.Tensor:
@@ -415,6 +831,8 @@ class LevelCostModel(nn.Module):
             use_upper_space=use_upper_space,
             dense=bool(info_dict.get("dense_upper_goal_projection", False)),
             goal_level=goal_level,
+            target_delta_t=info_dict.get("target_delta_t", None),
+            prefix_actions=info_dict.get("prefix_actions", None),
         )
 
         cost_info = dict(info_dict)
@@ -434,6 +852,8 @@ class LevelCostModel(nn.Module):
         use_upper_space: bool,
         dense: bool,
         goal_level: int,
+        target_delta_t: int | None = None,
+        prefix_actions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Encode predicted latents (and candidate actions) up to the goal's level."""
         if not self.upper_models or not use_upper_space:
@@ -452,7 +872,12 @@ class LevelCostModel(nn.Module):
         action_for_cost = None
         if action_candidates is not None:
             action_for_cost = self._encode_actions_up(
-                states, action_candidates, pad=pad, dense=dense
+                states,
+                action_candidates,
+                pad=pad,
+                dense=dense,
+                target_delta_t=target_delta_t,
+                prefix_actions=prefix_actions,
             )
         return pred_for_cost, action_for_cost
 
@@ -491,10 +916,48 @@ class LevelCostModel(nn.Module):
         *,
         pad: int,
         dense: bool,
+        target_delta_t: int | None = None,
+        prefix_actions: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Pool the candidate actions into the upper level's macro-actions."""
+        """Pool the candidate actions into the upper level's macro-actions.
+
+        In elastic mode (`target_delta_t` set or elastic upper action_encoder), prepends
+        any fixed `prefix_actions` (already executed in slots 0..e-1 during mid-chunk
+        suffix replanning), pads to `delta_max`, masks `j >= target_delta_t`, and
+        conditions `A^(l+1)` on `target_delta_t`.
+        """
         upper_model = self.upper_models[0]
         b, s = states.shape[:2]
+
+        if target_delta_t is not None or getattr(upper_model, "elastic_enabled", False):
+            cand_emb = self.model.action_embed(action_candidates)  # (B, S, H_cand, D_a)
+            if prefix_actions is not None:
+                pref = prefix_actions.to(device=action_candidates.device, dtype=action_candidates.dtype).detach()
+                if pref.ndim == 3:
+                    pref = pref.unsqueeze(1).expand(b, s, -1, -1)
+                pref_emb = self.model.action_embed(pref)
+                full_emb = torch.cat([pref_emb, cand_emb], dim=-2)
+            else:
+                full_emb = cand_emb
+
+            dt_val = int(target_delta_t) if target_delta_t is not None else int(full_emb.size(-2))
+            delta_max = int(getattr(upper_model, "delta_max", None) or max(dt_val, upper_model.temporal_stride))
+            cur_len = int(full_emb.size(-2))
+            if cur_len > delta_max:
+                full_emb = full_emb[..., :delta_max, :]
+                cur_len = delta_max
+            elif cur_len < delta_max:
+                pad_tail = full_emb.new_zeros(b, s, delta_max - cur_len, full_emb.size(-1))
+                full_emb = torch.cat([full_emb, pad_tail], dim=-2)
+
+            j_idx = torch.arange(delta_max, device=full_emb.device)
+            mask = (j_idx >= min(dt_val, delta_max)).view(1, 1, delta_max).expand(b * s, 1, delta_max)
+            chunks = full_emb.reshape(b * s, 1, delta_max, full_emb.size(-1))
+            chunks = chunks * (~mask).to(dtype=chunks.dtype).unsqueeze(-1)
+            dt_tensor = torch.full((b * s, 1), dt_val, device=full_emb.device, dtype=torch.long)
+            pooled = upper_model.action_encoder(chunks, padding_mask=mask, delta_t=dt_tensor)
+            return pooled.unflatten(0, (b, s))  # (B, S, 1, A_macro)
+
         # Embed, front-pad like the states, and pad the end to the state length so the
         # upper model chunks states and actions with the same windows.
         action_emb = self.model.action_embed(action_candidates)

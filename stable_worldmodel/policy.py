@@ -377,6 +377,8 @@ class WorldModelPolicy(BasePolicy):
         self._action_buffer = deque(maxlen=self.flatten_receding_horizon)
         self._steps_taken = 0
         self._policy_call_count = 0
+        if hasattr(self.solver, 'reset') and callable(self.solver.reset):
+            self.solver.reset()
 
     def _remaining_eval_steps(self) -> int | None:
         """Return the remaining environment-step budget, if one is set."""

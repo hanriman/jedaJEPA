@@ -21,6 +21,12 @@ from data import (
 )
 from eval_config_utils import _build_policy_plan_config, _is_hierarchical_solver
 from hierarchical_solver import build_hierarchical_solver
+from surprise_calibration import (
+    SURPRISE_STATS_FILENAME,
+    calibrate_surprise_stats,
+    load_surprise_stats,
+    save_surprise_stats,
+)
 from utils import resolve_model_checkpoint_path
 
 
@@ -202,9 +208,78 @@ def load_model(cfg: DictConfig, model=None):
     return model
 
 
+def _attach_surprise_calibration(cfg: DictConfig, model, solver) -> None:
+    """Load offline validation surprise calibration or lazily compute & cache it if missing."""
+    if not getattr(solver, "elastic_enabled", False):
+        return
+
+    elastic_plan = cfg.get("elastic_plan", None) or {}
+    explicit_path = elastic_plan.get("surprise_stats_path", None) if hasattr(elastic_plan, "get") else None
+    stats_path = None
+    if explicit_path:
+        stats_path = Path(explicit_path).expanduser()
+    elif cfg.get("policy", None) not in (None, "random"):
+        try:
+            ckpt_path = resolve_model_checkpoint_path(cfg.policy, cfg.get("cache_dir"))
+            stats_path = ckpt_path.parent / SURPRISE_STATS_FILENAME
+        except FileNotFoundError:
+            stats_path = None
+
+    if stats_path is not None and stats_path.exists():
+        stats = load_surprise_stats(stats_path)
+        solver.set_surprise_stats(
+            stats["mu_u2"], stats["sigma_u2"], stats.get("surprise_mode")
+        )
+        return
+
+    # Lazy calibration fallback on validation split when stats_path doesn't exist yet.
+    val_name = elastic_plan.get("val_dataset_name", None) if hasattr(elastic_plan, "get") else None
+    if not val_name:
+        ds_name = str(cfg.dataset.get("stats", cfg.eval.get("dataset_name", "")))
+        if ds_name.endswith("_train"):
+            val_name = ds_name[:-6] + "_val"
+    cache_dir = Path(cfg.cache_dir or swm.data.utils.get_cache_dir())
+    if val_name and (cache_dir / f"{val_name}.h5").exists():
+        from data import Compose, get_column_normalizer_from_artifact
+        from torch.utils.data import DataLoader
+
+        val_ds = swm.data.HDF5Dataset(
+            val_name,
+            keys_to_load=["pixels", "action"],
+            keys_to_cache=["action"],
+            cache_dir=cache_dir,
+            level1={"frameskip": int(cfg.hierarchical_plan_config.level1.action_block), "num_steps": 4},
+            variable_length=True,
+            min_valid_frames=4,
+            max_level1_frames=13,
+        )
+        artifact = getattr(model, "normalizer_artifact", None)
+        if artifact is None and cfg.get("policy", None) not in (None, "random"):
+            try:
+                artifact = _load_policy_normalizer_artifact(cfg)
+            except FileNotFoundError:
+                artifact = None
+        if artifact is not None and "action" in artifact.get("stats", {}):
+            val_ds.transform = Compose(
+                get_column_normalizer_from_artifact(artifact, "action", "action")
+            )
+        val_loader = DataLoader(val_ds, batch_size=32, shuffle=False, num_workers=0)
+        stats = calibrate_surprise_stats(model, val_loader, max_batches=20)
+        solver.set_surprise_stats(
+            stats["mu_u2"], stats["sigma_u2"], stats.get("surprise_mode")
+        )
+        if stats_path is not None:
+            try:
+                save_surprise_stats(stats, stats_path.parent)
+            except Exception:
+                pass
+
+
 def build_solver(cfg: DictConfig, model):
     if _is_hierarchical_solver(cfg):
-        return build_hierarchical_solver(cfg, model)
+        solver = build_hierarchical_solver(cfg, model)
+        _attach_surprise_calibration(cfg, model, solver)
+        return solver
     return hydra.utils.instantiate(cfg.solver, model=model)
 
 
@@ -313,6 +388,14 @@ def pop_solve_records(solver) -> list:
     return records
 
 
+def pop_replan_records(solver) -> list:
+    if solver is None or not hasattr(solver, "replan_records"):
+        return []
+    records = list(solver.replan_records)
+    solver.replan_records = []
+    return records
+
+
 def _run_chunked_eval(
     cfg: DictConfig,
     chunk_size: int,
@@ -396,6 +479,7 @@ def _run_chunked_eval(
         finally:
             world.close()
         metrics["solve_records"] = pop_solve_records(getattr(policy, "solver", None))
+        metrics["replan_records"] = pop_replan_records(getattr(policy, "solver", None))
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(_serialize_metrics(metrics)))
         os.replace(tmp, path)  # atomic: a preemption never leaves a partial chunk file
@@ -445,6 +529,12 @@ def _run_chunked_eval(
         tmp_compute = compute_path.with_name(f".{compute_path.name}.{os.getpid()}.tmp")
         tmp_compute.write_text(json.dumps(solve_records))
         os.replace(tmp_compute, compute_path)
+    replan_records = [r for c in chunks for r in c.get("replan_records", [])]
+    if replan_records:
+        replan_path = results_dir / "replan_telemetry.json"
+        tmp_replan = replan_path.with_name(f".{replan_path.name}.{os.getpid()}.tmp")
+        tmp_replan.write_text(json.dumps(replan_records))
+        os.replace(tmp_replan, replan_path)
     return metrics_to_save
 
 

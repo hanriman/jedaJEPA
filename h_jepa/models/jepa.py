@@ -653,8 +653,31 @@ class JEPA(nn.Module):
         return info
 
     def criterion(self, info_dict: dict):
-        """Planning cost: MSE between the last cost_last_n predicted embeddings and the goal."""
+        """Planning cost: MSE between the last cost_last_n predicted embeddings and the goal.
+
+        When `schedule_len` (shape (S,) or (B, S)) is present in info_dict for elastic
+        duration-schedule planning, each candidate s scores its terminal state at
+        index `schedule_len[s] - 1` within `pred_emb = predicted_embed_0[:, :, 1:, :]`.
+        """
         pred_emb = info_dict["predicted_embed_0"][:, :, 1:, :]
+        schedule_len = info_dict.get("schedule_len", None)
+        if schedule_len is not None:
+            B, S, T_pred, D = pred_emb.shape
+            slen = torch.as_tensor(schedule_len, device=pred_emb.device, dtype=torch.long)
+            if slen.ndim == 1:
+                slen = slen.unsqueeze(0).expand(B, S)
+            elif slen.ndim == 2 and slen.size(0) == 1 and B > 1:
+                slen = slen.expand(B, S)
+            idx = (slen - 1).clamp(0, T_pred - 1)  # (B, S)
+            gather_idx = idx.unsqueeze(-1).unsqueeze(-1).expand(B, S, 1, D)
+            pred_term = torch.gather(pred_emb, 2, gather_idx)  # (B, S, 1, D)
+            goal_emb = info_dict["goal_embed_0"]
+            if goal_emb.ndim == 3:
+                goal_emb = goal_emb.unsqueeze(1)
+            goal_emb = goal_emb[:, :, -1:, :].expand_as(pred_term).detach()
+            cost = F.mse_loss(pred_term, goal_emb, reduction="none")
+            return cost.sum(dim=tuple(range(2, cost.ndim)))
+
         cost_last_n = max(1, int(info_dict.get("cost_last_n", 1)))
         cost_window = min(cost_last_n, pred_emb.shape[-2])
 

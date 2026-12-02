@@ -103,7 +103,19 @@ class GradientSolver(torch.nn.Module):
         expanded_infos = {}
 
         for k, v in info_dict.items():
-            if torch.is_tensor(v):
+            if k in ('delta_schedule', 'schedule_len') and torch.is_tensor(v):
+                v_dev = v.to(self.device)
+                if k == 'delta_schedule':
+                    if v_dev.ndim == 2:
+                        v_batch = v_dev.unsqueeze(0).expand(current_bs, -1, -1)
+                    else:
+                        v_batch = v_dev[start_idx:end_idx]
+                else:
+                    if v_dev.ndim == 1:
+                        v_batch = v_dev.unsqueeze(0).expand(current_bs, -1)
+                    else:
+                        v_batch = v_dev[start_idx:end_idx]
+            elif torch.is_tensor(v):
                 v_batch = v[start_idx:end_idx].to(self.device)
                 v_batch = v_batch.unsqueeze(1).expand(
                     current_bs, num_samples, *v_batch.shape[1:]
@@ -133,15 +145,25 @@ class GradientSolver(torch.nn.Module):
         return improvement > threshold
 
     @torch.inference_mode()
-    def _rollout_final_actions(self, info_dict: dict, actions: torch.Tensor) -> dict:
+    def _rollout_final_actions(
+        self,
+        info_dict: dict,
+        actions: torch.Tensor,
+        winning_delta_schedule: torch.Tensor | None = None,
+    ) -> dict:
         """Roll out the model once with optimized actions and return predictions."""
         action_candidates = actions.to(self.device).unsqueeze(1)
-        info_dict = self._expand_info_dict_for_samples(
-            info_dict, start_idx=0, end_idx=self.n_envs, num_samples=1
+        rollout_src = {
+            k: v for k, v in info_dict.items() if k not in ('delta_schedule', 'schedule_len')
+        }
+        expanded = self._expand_info_dict_for_samples(
+            rollout_src, start_idx=0, end_idx=self.n_envs, num_samples=1
         )
+        if winning_delta_schedule is not None:
+            expanded['delta_schedule'] = winning_delta_schedule.to(self.device).unsqueeze(1)
 
         rollout_info = self.model.rollout(
-            info_dict,
+            expanded,
             action_candidates,
         )
 
@@ -158,9 +180,22 @@ class GradientSolver(torch.nn.Module):
 
         return predictions
 
-    def _get_action_prior_stats(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+    def _query_action_queue(self, delta_t: int | None = None) -> torch.Tensor | None:
+        getter = getattr(self.model, 'get_latent_action_queue', None)
+        if getter is None:
+            return None
+        if delta_t is not None:
+            try:
+                return getter(delta_t=delta_t)
+            except TypeError:
+                return getter()
+        return getter()
+
+    def _get_action_prior_stats(
+        self, delta_t: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Estimate mean/std prior from queued latent actions, if available."""
-        queue = getattr(self.model, 'get_latent_action_queue', lambda: None)()
+        queue = self._query_action_queue(delta_t=delta_t)
         if not (torch.is_tensor(queue) and queue.numel() > 0):
             return None
 
@@ -172,10 +207,12 @@ class GradientSolver(torch.nn.Module):
 
         return mean, std
 
-    def _get_action_clip_bounds(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+    def _get_action_clip_bounds(
+        self, delta_t: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Estimate per-dimension clipping bounds from queued latent actions."""
         if self.action_clip_sigma is not None:
-            prior_stats = self._get_action_prior_stats()
+            prior_stats = self._get_action_prior_stats(delta_t=delta_t)
             if prior_stats is None:
                 mean = torch.zeros(self.action_dim, device=self.device)
                 std = torch.ones(self.action_dim, device=self.device)
@@ -183,7 +220,7 @@ class GradientSolver(torch.nn.Module):
                 mean, std = prior_stats
             return mean - self.action_clip_sigma * std, mean + self.action_clip_sigma * std
 
-        queue = getattr(self.model, 'get_latent_action_queue', lambda: None)()
+        queue = self._query_action_queue(delta_t=delta_t)
         if not (torch.is_tensor(queue) and queue.numel() > 0):
             return None
 
@@ -194,6 +231,58 @@ class GradientSolver(torch.nn.Module):
         upper = torch.quantile(queue, 0.98, dim=0)
 
         return lower, upper
+
+    def _build_per_schedule_stats(
+        self, delta_schedule: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Build per-(sample, step) prior mean/std and 2nd-98th clip bounds from
+        per-(level, delta_t) ring buffers.
+        delta_schedule: (S, H) long tensor.
+        Returns (mean_map, std_map, lower_map, upper_map) each of shape (1, S, H, A).
+        """
+        dt = delta_schedule.to(self.device).long()
+        S, H = dt.shape
+        A = self.action_dim
+        mean_map = torch.zeros(S, H, A, device=self.device)
+        std_map = torch.ones(S, H, A, device=self.device)
+        lower_map = torch.empty(S, H, A, device=self.device)
+        upper_map = torch.empty(S, H, A, device=self.device)
+        has_clips = True
+
+        for d_val in torch.unique(dt).tolist():
+            mask = dt == int(d_val)
+            stats = self._get_action_prior_stats(delta_t=int(d_val))
+            if stats is None and self.model.level > 1:
+                raise AssertionError(
+                    f'Higher-level GD requires latent action priors for delta_t={d_val}.'
+                )
+            if stats is not None:
+                mean_d, std_d = stats
+                mean_map[mask] = mean_d
+                std_map[mask] = std_d
+            clips = self._get_action_clip_bounds(delta_t=int(d_val))
+            if clips is None:
+                has_clips = False
+            else:
+                low_d, high_d = clips
+                lower_map[mask] = low_d
+                upper_map[mask] = high_d
+
+        if not has_clips:
+            return mean_map.unsqueeze(0), std_map.unsqueeze(0), None, None
+        return (
+            mean_map.unsqueeze(0),
+            std_map.unsqueeze(0),
+            lower_map.unsqueeze(0),
+            upper_map.unsqueeze(0),
+        )
+
+    def _estimate_predictor_param_count(self) -> int:
+        inner = getattr(self.model, 'model', self.model)
+        pred = getattr(inner, 'predictor', None)
+        if pred is None:
+            return 0
+        return sum(p.numel() for p in pred.parameters())
 
     @property
     def n_envs(self) -> int:
@@ -218,12 +307,34 @@ class GradientSolver(torch.nn.Module):
         self,
         actions: torch.Tensor | None = None,
         planning_horizon: int | None = None,
-    ) -> None:
-        """Initialize the action tensor for optimization."""
+        delta_schedule: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Initialize the action tensor for optimization; returns optional per-schedule clip bounds."""
         if planning_horizon is None:
             planning_horizon = self.horizon
 
         print(f"level {self.level} planning horizon: {planning_horizon }")
+
+        if delta_schedule is not None:
+            mean_map, std_map, lower_map, upper_map = self._build_per_schedule_stats(
+                delta_schedule
+            )
+            std_map = std_map * self.var_scale
+            init_actions = mean_map.expand(self._n_envs, -1, -1, -1).clone()
+            if self.num_samples > 1:
+                init_actions[:, 1:] += (
+                    torch.randn(
+                        init_actions[:, 1:].shape,
+                        generator=self.torch_gen,
+                        device=self.device,
+                    )
+                    * std_map[:, 1:]
+                )
+            if hasattr(self, 'init') and self.init.shape == init_actions.shape:
+                self.init.copy_(init_actions)
+            else:
+                self.init = torch.nn.Parameter(init_actions)
+            return lower_map, upper_map
 
         prior_stats = self._get_action_prior_stats()
         if self.model.level > 1:
@@ -269,6 +380,7 @@ class GradientSolver(torch.nn.Module):
             self.init.copy_(actions)
         else:
             self.init = torch.nn.Parameter(actions)
+        return None, None
 
     def solve(
         self,
@@ -291,9 +403,23 @@ class GradientSolver(torch.nn.Module):
             )
         outputs = {}
 
+        delta_schedule = info_dict.get('delta_schedule', None)
+        schedule_len = info_dict.get('schedule_len', None)
+        if delta_schedule is not None and torch.is_tensor(delta_schedule):
+            planning_horizon = int(delta_schedule.shape[-1])
+
         with torch.no_grad():
-            self.init_action(init_action, planning_horizon=planning_horizon)
-        clip_bounds = self._get_action_clip_bounds()
+            sched_lower, sched_upper = self.init_action(
+                init_action,
+                planning_horizon=planning_horizon,
+                delta_schedule=delta_schedule,
+            )
+        if sched_lower is not None and sched_upper is not None:
+            clip_bounds = (sched_lower, sched_upper)
+            clip_is_per_schedule = True
+        else:
+            clip_bounds = self._get_action_clip_bounds()
+            clip_is_per_schedule = False
 
         # Determine batch size (default to all envs if not specified which can cause memory issues)
         batch_size = (
@@ -303,6 +429,7 @@ class GradientSolver(torch.nn.Module):
 
         # Lists to hold results from each batch to be concatenated later
         batch_top_actions_list = []
+        batch_top_idx_list = []
 
         # --- Outer Loop: Iterate over batches ---
         per_env_iters = []
@@ -370,10 +497,13 @@ class GradientSolver(torch.nn.Module):
 
                 if clip_bounds is not None:
                     lower, upper = clip_bounds
-                    batch_init.data.clamp_(
-                        min=lower.view(1, 1, 1, -1),
-                        max=upper.view(1, 1, 1, -1),
-                    )
+                    if clip_is_per_schedule:
+                        batch_init.data.clamp_(min=lower, max=upper)
+                    else:
+                        batch_init.data.clamp_(
+                            min=lower.view(1, 1, 1, -1),
+                            max=upper.view(1, 1, 1, -1),
+                        )
 
                 if self.early_stop_patience > 0:
                     total_best_costs = costs.min(dim=1).values.detach().cpu().tolist()
@@ -410,25 +540,54 @@ class GradientSolver(torch.nn.Module):
 
             top_actions_batch = batch_init[batch_indices, top_idx]
             batch_top_actions_list.append(top_actions_batch.detach().cpu())
+            batch_top_idx_list.append(top_idx.detach().cpu())
 
             per_env_iters.extend([int(iters_run)] * current_bs)
             per_env_time.extend([time.time() - batch_t0] * current_bs)
 
         # Concatenate all batch results
         outputs['actions'] = torch.cat(batch_top_actions_list, dim=0)
+        outputs['winning_idx'] = torch.cat(batch_top_idx_list, dim=0)
+        winning_delta_schedule = None
+        if delta_schedule is not None and torch.is_tensor(delta_schedule):
+            ds_cpu = delta_schedule.detach().cpu()
+            w_idx = outputs['winning_idx']
+            if ds_cpu.ndim == 2:
+                winning_delta_schedule = ds_cpu[w_idx]
+            else:
+                b_ar = torch.arange(total_envs)
+                winning_delta_schedule = ds_cpu[b_ar, w_idx]
+            outputs['winning_delta_schedule'] = winning_delta_schedule
+            if schedule_len is not None and torch.is_tensor(schedule_len):
+                sl_cpu = schedule_len.detach().cpu()
+                outputs['winning_schedule_len'] = (
+                    sl_cpu[w_idx] if sl_cpu.ndim == 1 else sl_cpu[torch.arange(total_envs), w_idx]
+                )
+
         outputs['predictions'] = self._rollout_final_actions(
-            info_dict, outputs['actions']
+            info_dict, outputs['actions'], winning_delta_schedule=winning_delta_schedule
         )
         end_time = time.time()
         print(
             f'GradientSolver.solve completed in {end_time - start_time:.4f} seconds.'
         )
 
+        total_iters = int(sum(per_env_iters))
+        fwd_calls = (total_iters + total_envs) * int(self.num_samples) * int(planning_horizon)
+        bwd_calls = total_iters * int(self.num_samples) * int(planning_horizon)
+        hit_max = [int(it >= int(self.n_steps)) for it in per_env_iters]
+        pred_params = self._estimate_predictor_param_count()
+        est_tflops = float((2 * fwd_calls + 4 * bwd_calls) * pred_params) / 1e12
+
         self.solve_records.append({
             'level': int(getattr(self, 'level', 1)),
             'horizon': int(planning_horizon),
             'num_samples': int(self.num_samples),
             'n_iters': per_env_iters,          # one entry per env (batch_size=1 -> per episode)
+            'hit_max_iters': hit_max,
+            'predictor_fwd_calls': fwd_calls,
+            'predictor_bwd_calls': bwd_calls,
+            'estimated_tflops': est_tflops,
             'wall_clock': end_time - start_time,
             'wall_clock_per_env': per_env_time,
         })

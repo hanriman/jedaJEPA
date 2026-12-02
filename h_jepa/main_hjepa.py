@@ -18,6 +18,7 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
 from hjepa_utils import create_world_model, hjepa_forward
+from surprise_calibration import SurpriseCalibrationCallback
 from utils import (
     ModelObjectCallBack,
     DebugArtifactCleanupCallback,
@@ -408,12 +409,18 @@ def run(cfg):
             find_unused_parameters=False,
         )
 
+    surprise_calibration_callback = SurpriseCalibrationCallback(
+        run_dir=run_dir,
+        val_loader=val,
+    )
+
     trainer = pl.Trainer(
         **trainer_cfg,
         callbacks=[
         *resume_callbacks,
         debug_cleanup_callback,
         object_dump_callback,
+        surprise_calibration_callback,
         planning_eval_callback,
         final_probing_decoding_eval_callback,
         lr_callback,
