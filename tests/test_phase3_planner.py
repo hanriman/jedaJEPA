@@ -258,3 +258,112 @@ def test_offline_surprise_calibration_and_roundtrip(tmp_path: Path):
     loaded = load_surprise_stats(saved_path)
     assert abs(loaded["mu_u2"] - stats["mu_u2"]) < 1e-8
     assert abs(loaded["sigma_u2"] - stats["sigma_u2"]) < 1e-8
+
+
+def test_l3_config_level2_action_weight_and_schedule_len_masking():
+    cfg_path = (
+        Path(__file__).resolve().parents[1]
+        / "h_jepa"
+        / "config"
+        / "eval"
+        / "pusht_jedajepa_l3.yaml"
+    )
+    cfg = OmegaConf.load(cfg_path)
+    assert float(cfg.hierarchical_plan_config.level1.action_cost_weight) == 0.2
+    assert float(cfg.hierarchical_plan_config.level2.action_cost_weight) == 0.0
+
+    # Verify LevelCostModel._encode_actions_up ignores unused slots beyond per-candidate schedule_len.
+    model = _build_populated_elastic_model(num_levels=3)
+    l2 = model.get_level(2)
+    l3 = model.get_level(3)
+    cost_model = LevelCostModel(model=l2, upper_models=[l3])
+
+    B, S, H_max, A = 1, 2, 3, 4
+    states = torch.randn(B, S, H_max + 1, 32)
+    acts = torch.randn(B, S, H_max, A)
+    sched_len = torch.tensor([[2, 3]], dtype=torch.long)
+
+    out_orig = cost_model._encode_actions_up(
+        states, acts, pad=0, dense=True, target_delta_t=3, schedule_len=sched_len
+    )
+    # Perturb slot 2 of candidate 0 (which has schedule_len=2 -> slot 2 is masked out!).
+    acts_pert = acts.clone()
+    acts_pert[0, 0, 2] += 1000.0
+    out_pert = cost_model._encode_actions_up(
+        states, acts_pert, pad=0, dense=True, target_delta_t=3, schedule_len=sched_len
+    )
+    assert torch.allclose(out_orig[0, 0], out_pert[0, 0], atol=1e-6)
+
+
+def test_elastic_multi_env_guard_and_per_template_mean_init():
+    model = _build_populated_elastic_model(num_levels=2)
+    solver = _build_test_solver(model, beta1=0.0, kappa=2.0, num_samples_upper=16)
+
+    # Multi-env input (B=2) must raise a clear error instead of silently corrupting env 1.
+    multi_info = {
+        "pixels": torch.randn(2, 1, 3, 28, 28),
+        "goal": torch.randn(2, 1, 3, 28, 28),
+    }
+    with pytest.raises(ValueError, match="num_envs == 1"):
+        solver.solve(multi_info, steps_taken=0, eval_budget=90)
+
+    # Per-template mean init: all 8 distinct templates get an exact noiseless mean candidate.
+    l2_solver = solver.level_solvers[2]
+    pool = build_elastic_schedule_pool(
+        num_samples=16, base_horizon=4, delta_min=2, delta_max=4, remaining_budget=16
+    )
+    assert pool is not None
+    delta_sched, _ = pool
+    with torch.no_grad():
+        mean_map, _, _, _ = l2_solver._build_per_schedule_stats(delta_sched)
+        l2_solver.init_action(planning_horizon=4, delta_schedule=delta_sched)
+        # First 8 candidates correspond to the 8 distinct canonical schedules (arange % 8).
+        assert torch.allclose(l2_solver.init[0, :8], mean_map[0, :8], atol=1e-6)
+        # Remaining 8 candidates have Gaussian exploration noise added.
+        assert (l2_solver.init[0, 8:] - mean_map[0, 8:]).abs().max().item() > 1e-4
+
+
+def test_surprise_calibration_mode_mismatch_protection(tmp_path: Path):
+    from planning_eval import _attach_surprise_calibration
+    from surprise_calibration import SurpriseCalibrationCallback
+
+    # Callback must cap max_batches by default to prevent DDP teardown timeouts.
+    cb = SurpriseCalibrationCallback(run_dir=tmp_path, val_loader=[])
+    assert cb.max_batches is not None and cb.max_batches <= 128
+
+    model = _build_populated_elastic_model(num_levels=2)
+    ckpt_path = tmp_path / "model_object.ckpt"
+    torch.save(model, ckpt_path)
+    save_surprise_stats(
+        {"mu_u2": 1.23, "sigma_u2": 0.45, "count": 100, "surprise_mode": "slow"},
+        tmp_path,
+    )
+
+    # Slow solver should load slow stats.
+    solver_slow = _build_test_solver(model, kappa=2.0)
+    solver_slow.surprise_mode = "slow"
+    cfg_slow = OmegaConf.create({
+        "policy": str(ckpt_path),
+        "cache_dir": str(tmp_path),
+        "elastic_plan": {"enabled": True, "surprise_mode": "slow"},
+        "dataset": {"stats": "nonexistent_train"},
+        "eval": {"dataset_name": "nonexistent_train"},
+    })
+    _attach_surprise_calibration(cfg_slow, model, solver_slow)
+    assert abs(solver_slow.mu_u2 - 1.23) < 1e-6
+    assert solver_slow.surprise_mode == "slow"
+
+    # Raw solver MUST NOT load slow stats or have its surprise_mode overwritten to "slow"!
+    solver_raw = _build_test_solver(model, kappa=2.0)
+    solver_raw.surprise_mode = "raw"
+    solver_raw.mu_u2 = 9.99
+    cfg_raw = OmegaConf.create({
+        "policy": str(ckpt_path),
+        "cache_dir": str(tmp_path),
+        "elastic_plan": {"enabled": True, "surprise_mode": "raw"},
+        "dataset": {"stats": "nonexistent_train"},
+        "eval": {"dataset_name": "nonexistent_train"},
+    })
+    _attach_surprise_calibration(cfg_raw, model, solver_raw)
+    assert solver_raw.surprise_mode == "raw"
+    assert abs(solver_raw.mu_u2 - 9.99) < 1e-6

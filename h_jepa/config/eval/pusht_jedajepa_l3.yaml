@@ -84,7 +84,7 @@ hierarchical_plan_config:
     action_block: 1
     action_dim: 4
     cost_last_n: 1
-    action_cost_weight: 0.2
+    action_cost_weight: 0.0
     horizon_one_goal_cost_space: lower
   level3:
     horizon: 4

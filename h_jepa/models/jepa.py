@@ -110,13 +110,56 @@ class ProjectedPredictor(nn.Module):
         self.predictor = predictor
         self.projector = projector or nn.Identity()
 
-    def forward(self, emb, act_emb, delta_t: torch.Tensor | None = None):
+    def forward(
+        self,
+        emb,
+        act_emb,
+        delta_t: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
+    ):
         if delta_t is not None:
             preds = self.predictor(emb, act_emb, delta_t=delta_t)
         else:
             preds = self.predictor(emb, act_emb)
-        preds = self.projector(rearrange(preds, "b t d -> (b t) d"))
-        return rearrange(preds, "(b t) ... -> b t ...", b=emb.size(0))
+        B, T = emb.size(0), emb.size(1)
+        flat_preds = rearrange(preds, "b t d -> (b t) d")
+        if valid_mask is None or isinstance(self.projector, nn.Identity):
+            out = self.projector(flat_preds)
+            return rearrange(out, "(b t) ... -> b t ...", b=B)
+
+        mask_flat = valid_mask.to(device=flat_preds.device, dtype=torch.bool).reshape(B * T)
+        if bool(mask_flat.all().item()):
+            out = self.projector(flat_preds)
+            return rearrange(out, "(b t) ... -> b t ...", b=B)
+
+        n_valid = int(mask_flat.sum().item())
+        if n_valid == 0:
+            # Preserve autograd graph through both predictor and projector with zero gradient
+            # without updating BatchNorm1d running statistics.
+            was_training = self.projector.training
+            self.projector.eval()
+            try:
+                dummy = self.projector(flat_preds[:1])
+            finally:
+                self.projector.train(was_training)
+            out_shape = (B, T, *dummy.shape[1:])
+            return dummy.new_zeros(out_shape) + dummy.sum() * 0.0 + flat_preds.sum() * 0.0
+
+        valid_in = flat_preds[mask_flat]
+        if n_valid == 1 and self.projector.training:
+            # BatchNorm1d cannot compute batch variance on a single sample in train mode.
+            was_training = self.projector.training
+            self.projector.eval()
+            try:
+                valid_out = self.projector(valid_in)
+            finally:
+                self.projector.train(was_training)
+        else:
+            valid_out = self.projector(valid_in)
+
+        out_flat = valid_out.new_zeros(B * T, *valid_out.shape[1:])
+        out_flat[mask_flat] = valid_out
+        return rearrange(out_flat, "(b t) ... -> b t ...", b=B)
 
 
 class JEPA(nn.Module):
@@ -285,26 +328,87 @@ class JEPA(nn.Module):
             self.latent_action_queue = None
             return
 
-        if "latent_action_queue" not in self._buffers:
-            self.register_buffer(
-                "latent_action_queue", torch.empty(0, 0), persistent=True
-            )
-        elif self.latent_action_queue is None:
-            self._buffers["latent_action_queue"] = torch.empty(0, 0)
+        action_dim = int(getattr(self.action_encoder, "output_dim", 4))
+        self.register_buffer(
+            "latent_action_queue",
+            torch.zeros(queue_size, action_dim, dtype=torch.float32),
+            persistent=True,
+        )
+        self.register_buffer(
+            "latent_action_queue_len",
+            torch.zeros((), dtype=torch.long),
+            persistent=True,
+        )
+        self.register_buffer(
+            "latent_action_queue_ptr",
+            torch.zeros((), dtype=torch.long),
+            persistent=True,
+        )
 
-        queue = self.latent_action_queue
-        if torch.is_tensor(queue) and queue.ndim == 2 and queue.numel() > 0:
-            self._buffers["latent_action_queue"] = queue[-queue_size:]
-
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        # latent_action_queue grows during training, so a fresh model's empty (0,0)
-        # buffer can't receive a checkpoint's (queue_size, A_emb) tensor under strict
-        # load. Resize it to the saved shape before the parent copies into it.
-        key = prefix + "latent_action_queue"
-        if key in state_dict and "latent_action_queue" in self._buffers:
-            saved = state_dict[key]
-            self._buffers["latent_action_queue"] = saved.new_empty(saved.shape)
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        # Support both fixed-shape ring-buffer checkpoints (with _len/_ptr) and
+        # legacy upstream H-JEPA checkpoints (variable-length latent_action_queue only).
+        q_key = prefix + "latent_action_queue"
+        len_key = prefix + "latent_action_queue_len"
+        ptr_key = prefix + "latent_action_queue_ptr"
+        if q_key in state_dict and "latent_action_queue" in self._buffers:
+            saved = state_dict[q_key]
+            if len_key not in state_dict:
+                cur_buf = self._buffers["latent_action_queue"]
+                Q = int(self.action_queue_size) if int(self.action_queue_size) > 0 else saved.size(0)
+                if saved.ndim == 2 and saved.numel() > 0:
+                    A = saved.size(1)
+                    k = min(saved.size(0), Q)
+                else:
+                    A = cur_buf.size(-1) if cur_buf.ndim == 2 and cur_buf.numel() > 0 else 4
+                    k = 0
+                buf = cur_buf.new_zeros((max(Q, 1), A), dtype=torch.float32) if Q > 0 else cur_buf.new_empty((0, A))
+                if k > 0:
+                    buf[:k].copy_(saved[-k:].to(device=buf.device, dtype=torch.float32))
+                self._buffers["latent_action_queue"] = buf
+                if "latent_action_queue_len" in self._buffers:
+                    self._buffers["latent_action_queue_len"] = torch.tensor(
+                        k, dtype=torch.long, device=buf.device
+                    )
+                if "latent_action_queue_ptr" in self._buffers:
+                    self._buffers["latent_action_queue_ptr"] = torch.tensor(
+                        k % max(Q, 1), dtype=torch.long, device=buf.device
+                    )
+                sd_copy = dict(state_dict)
+                sd_copy.pop(q_key, None)
+                super()._load_from_state_dict(
+                    sd_copy,
+                    prefix,
+                    local_metadata,
+                    strict,
+                    missing_keys,
+                    unexpected_keys,
+                    error_msgs,
+                )
+                for handled in (q_key, len_key, ptr_key):
+                    while handled in missing_keys:
+                        missing_keys.remove(handled)
+                return
+            elif self._buffers["latent_action_queue"].shape != saved.shape:
+                self._buffers["latent_action_queue"] = saved.new_empty(saved.shape)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     @torch.no_grad()
     def update_elastic_action_queues(
@@ -386,7 +490,26 @@ class JEPA(nn.Module):
         queue = self.latent_action_queue
         if queue is None:
             return
-        queue_size = int(self.action_queue_size)
+        Q = int(self.action_queue_size)
+        if "latent_action_queue_len" in self._buffers and queue.size(0) == Q:
+            # In-place fixed-shape ring-buffer update (DDP broadcast_buffers safe).
+            samples_f = samples.to(device=queue.device, dtype=queue.dtype)
+            n = int(samples_f.size(0))
+            if n >= Q:
+                queue.copy_(samples_f[-Q:])
+                self.latent_action_queue_ptr.zero_()
+                self.latent_action_queue_len.fill_(Q)
+            else:
+                ptr = int(self.latent_action_queue_ptr.item())
+                first = min(n, Q - ptr)
+                queue[ptr : ptr + first].copy_(samples_f[:first])
+                rem = n - first
+                if rem > 0:
+                    queue[:rem].copy_(samples_f[first:])
+                self.latent_action_queue_ptr.fill_((ptr + n) % Q)
+                new_len = min(Q, int(self.latent_action_queue_len.item()) + n)
+                self.latent_action_queue_len.fill_(new_len)
+            return
 
         if queue.numel() == 0:
             updated = samples
@@ -396,7 +519,7 @@ class JEPA(nn.Module):
                 dim=0,
             )
 
-        self._buffers["latent_action_queue"] = updated[-queue_size:]
+        self._buffers["latent_action_queue"] = updated[-Q:]
 
     def get_latent_action_queue(self, delta_t: int | None = None) -> torch.Tensor | None:
         """Return latent action queue (optionally for a specific delta_t), or None if empty."""
@@ -422,6 +545,13 @@ class JEPA(nn.Module):
         queue = getattr(self, "latent_action_queue", None)
         if not torch.is_tensor(queue) or queue.numel() == 0:
             return None
+
+        q_len_buf = self._buffers.get("latent_action_queue_len", None)
+        if torch.is_tensor(q_len_buf):
+            length = int(q_len_buf.item())
+            if length <= 0:
+                return None
+            return queue[:length]
 
         return queue
 
@@ -483,12 +613,21 @@ class JEPA(nn.Module):
             return int(pos_emb.size(1))
         return 3
 
-    def predict(self, emb, act_emb, delta_t: torch.Tensor | None = None):
+    def predict(
+        self,
+        emb,
+        act_emb,
+        delta_t: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
+    ):
         """Predict next state embedding.
         emb: (B, T, D)
         act_emb: (B, T, A_emb)
         delta_t: optional (B, T) integer jump durations
+        valid_mask: optional (B, T) bool mask preventing BatchNorm contamination on padded slots
         """
+        if isinstance(self.predictor, ProjectedPredictor):
+            return self.predictor(emb, act_emb, delta_t=delta_t, valid_mask=valid_mask)
         if delta_t is not None:
             return self.predictor(emb, act_emb, delta_t=delta_t)
         return self.predictor(emb, act_emb)

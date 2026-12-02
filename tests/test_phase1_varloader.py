@@ -249,3 +249,152 @@ def test_arm1b_smoke_optimization_steps():
     assert last_loss < first_loss
     for lvl in (1, 2, 3):
         assert float(logged[f"fit/erank_min_level{lvl}"].item()) > 1.0
+
+
+def test_batchnorm_invariance_to_zero_padding_and_masked_transitions():
+    """Verify BatchNorm1d running stats and outputs are completely invariant to
+    trailing zero-padded frames (encoder) and invalid masked transitions (predictor)."""
+    torch.manual_seed(123)
+    cfg = _make_tiny_hjepa_cfg(num_levels=2)
+    m_clean, _ = create_world_model(cfg)
+    m_padded, _ = create_world_model(cfg)
+    m_padded.load_state_dict(m_clean.state_dict())
+    m_clean.train()
+    m_padded.train()
+
+    B = 4
+    px_clean = torch.randn(B, 7, 3, 28, 28)
+    act_clean = torch.randn(B, 7, 10)
+    # Pad from 7 -> 13 frames with extreme black-like constant values.
+    px_pad = torch.cat([px_clean, torch.full((B, 6, 3, 28, 28), -2.1)], dim=1)
+    act_pad = torch.cat([act_clean, torch.zeros(B, 6, 10)], dim=1)
+
+    info_clean = {"pixels": px_clean, "action": act_clean}
+    info_pad = {"pixels": px_pad, "action": act_pad}
+    valid_mask_pad = torch.arange(13)[None, :] < torch.full((B, 1), 7)
+
+    m_clean._encode_level1(info_clean, "pixels", range(7), valid_mask=None)
+    m_padded._encode_level1(info_pad, "pixels", range(13), valid_mask=valid_mask_pad)
+
+    assert torch.allclose(info_clean["embed_1"], info_pad["embed_1"][:, :7], atol=1e-5)
+    assert torch.all(info_pad["embed_1"][:, 7:] == 0)
+
+    bn_clean = m_clean.get_level(1).encoder.projector.net[1]
+    bn_padded = m_padded.get_level(1).encoder.projector.net[1]
+    assert isinstance(bn_clean, torch.nn.BatchNorm1d)
+    assert torch.allclose(bn_clean.running_mean, bn_padded.running_mean, atol=1e-5)
+    assert torch.allclose(bn_clean.running_var, bn_padded.running_var, atol=1e-5)
+
+    # Also verify ProjectedPredictor BatchNorm1d is invariant to masked transitions.
+    j_clean = m_clean.get_level(1)
+    j_padded = m_padded.get_level(1)
+    emb_v = torch.randn(2, 3, 32)
+    act_v = torch.randn(2, 3, 32)
+    emb_mix = torch.cat([emb_v, torch.full((2, 3, 32), 50.0)], dim=0)
+    act_mix = torch.cat([act_v, torch.full((2, 3, 32), -50.0)], dim=0)
+    vm_mix = torch.tensor(
+        [[True, True, True], [True, True, True], [False, False, False], [False, False, False]],
+        dtype=torch.bool,
+    )
+    pred_clean = j_clean.predict(emb_v, act_v, valid_mask=None)
+    pred_mix = j_padded.predict(emb_mix, act_mix, valid_mask=vm_mix)
+    assert torch.allclose(pred_clean, pred_mix[:2], atol=1e-5)
+    pbn_clean = j_clean.predictor.projector.net[1]
+    pbn_padded = j_padded.predictor.projector.net[1]
+    assert torch.allclose(pbn_clean.running_mean, pbn_padded.running_mean, atol=1e-5)
+    assert torch.allclose(pbn_clean.running_var, pbn_padded.running_var, atol=1e-5)
+
+
+class _Arm1bDDPWrapper(torch.nn.Module):
+    def __init__(self, model, losses, cfg):
+        super().__init__()
+        self.model = model
+        self.cfg = cfg
+        for k, v in losses.items():
+            setattr(self, k, v)
+
+    def log_dict(self, *args, **kwargs):
+        pass
+
+    def forward(self, batch):
+        return hjepa_forward(self, batch, "fit", self.cfg, normalize_batch=lambda b: None)["loss"]
+
+
+def _ddp_arm1b_worker(rank: int, world_size: int, init_file: str, ckpt_file: str, out_file: str) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        torch.manual_seed(42)
+        cfg = _make_tiny_hjepa_cfg(num_levels=3)
+        model, losses = create_world_model(cfg)
+        ddp_mod = DDP(_Arm1bDDPWrapper(model, losses, cfg), find_unused_parameters=False, broadcast_buffers=True)
+        opt = torch.optim.AdamW(ddp_mod.parameters(), lr=1e-3)
+
+        torch.manual_seed(200 + rank)
+        B, T1 = 4, 13
+        # Deliberately give Rank 0 and Rank 1 completely different valid transition counts!
+        vlen = torch.tensor([4, 4, 6, 8] if rank == 0 else [13, 13, 13, 13], dtype=torch.long)
+        batch = {
+            "pixels_level1": torch.randn(B, T1, 3, 28, 28),
+            "action_level1": torch.randn(B, T1, 10),
+            "valid_len": vlen,
+        }
+        # Two steps ensure step 1 exercises DDP broadcast_buffers=True on latent_action_queue.
+        for _ in range(2):
+            opt.zero_grad()
+            loss = ddp_mod(batch)
+            loss.backward()
+            opt.step()
+
+        if rank == 0:
+            sd = ddp_mod.module.model.state_dict()
+            torch.save(sd, ckpt_file)
+
+            # 1) Strict reload of fixed-shape ring-buffer checkpoint.
+            fresh, _ = create_world_model(cfg)
+            fresh.load_state_dict(torch.load(ckpt_file, weights_only=True), strict=True)
+            q2_orig = ddp_mod.module.model.get_level(2).get_latent_action_queue()
+            q2_fresh = fresh.get_level(2).get_latent_action_queue()
+
+            # 2) Strict reload of legacy upstream HF checkpoint (variable-length queue, no _len/_ptr).
+            legacy_sd = {
+                k: v for k, v in sd.items()
+                if not (k.endswith("latent_action_queue_len") or k.endswith("latent_action_queue_ptr"))
+            }
+            legacy_rows = torch.randn(17, 4)
+            legacy_sd["jepas.1.latent_action_queue"] = legacy_rows
+            legacy_sd["jepas.2.latent_action_queue"] = legacy_rows[:5]
+            legacy_fresh, _ = create_world_model(cfg)
+            legacy_fresh.load_state_dict(legacy_sd, strict=True)
+            legacy_q2 = legacy_fresh.get_level(2).get_latent_action_queue()
+
+            torch.save(
+                {
+                    "loss_finite": bool(torch.isfinite(loss).item()),
+                    "q2_equal": bool(q2_orig is not None and q2_fresh is not None and torch.equal(q2_orig, q2_fresh)),
+                    "legacy_q2_equal": bool(legacy_q2 is not None and torch.allclose(legacy_q2, legacy_rows)),
+                },
+                out_file,
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_arm1b_ddp_uneven_valid_queue_and_legacy_checkpoint(tmp_path: Path):
+    init_file = str(tmp_path / "arm1b_ddp_init")
+    ckpt_file = str(tmp_path / "arm1b_ckpt.pt")
+    out_file = str(tmp_path / "arm1b_out.pt")
+    mp.spawn(
+        _ddp_arm1b_worker,
+        args=(2, init_file, ckpt_file, out_file),
+        nprocs=2,
+        join=True,
+    )
+    res = torch.load(out_file, weights_only=False)
+    assert res["loss_finite"] is True
+    assert res["q2_equal"] is True
+    assert res["legacy_q2_equal"] is True

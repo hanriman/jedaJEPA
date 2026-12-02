@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -36,7 +37,41 @@ HF_UPSTREAM_DATASET_REPO = "jepa-world-models/h-jepa"
 GLOBAL_BATCH_SIZE = 128
 
 
-def build_arm_spec(arm: str, levels: int, *, kappa: float | None = None) -> dict[str, Any]:
+def format_kappa_tag(kappa: float) -> str:
+    """Format a kappa threshold into a filesystem-safe directory suffix."""
+    val = float(kappa)
+    if math.isinf(val):
+        return "k_neginf" if val < 0 else "k_posinf"
+    return f"k_{val:g}"
+
+
+def resolve_eval_out_dir(
+    run_dir: Path,
+    arm_spec: dict[str, Any],
+    *,
+    kappa: float | None = None,
+    receding_horizon: int | None = None,
+    eval_tag: str | None = None,
+) -> Path:
+    """Resolve a unique evaluation output directory so kappa/receding-horizon sweeps
+    never silently reuse cached chunk JSONs from prior eval settings."""
+    parts = [f"eval_{arm_spec['eval_config']}"]
+    if kappa is not None:
+        parts.append(format_kappa_tag(kappa))
+    if receding_horizon is not None:
+        parts.append(f"rh{int(receding_horizon)}")
+    if eval_tag:
+        parts.append(str(eval_tag).strip())
+    return run_dir / "_".join(parts)
+
+
+def build_arm_spec(
+    arm: str,
+    levels: int,
+    *,
+    kappa: float | None = None,
+    receding_horizon: int | None = None,
+) -> dict[str, Any]:
     """Return Hydra training & evaluation configs and CLI overrides for Arms 1a–6."""
     arm = str(arm).strip().lower()
     levels = int(levels)
@@ -153,6 +188,10 @@ def build_arm_spec(arm: str, levels: int, *, kappa: float | None = None) -> dict
     else:
         raise ValueError(f"Unknown arm {arm!r}. Choose from: 1a, 1b, 2, 3, 4, 5, 6")
 
+    if receding_horizon is not None:
+        spec["eval_overrides"].append(
+            f"hierarchical_plan_config.receding_horizon={int(receding_horizon)}"
+        )
     spec["levels"] = levels
     return spec
 
@@ -528,6 +567,13 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--pcie-container", action="store_true", help="Enable Kaggle T4x2 NCCL PCIe guards")
     parser.add_argument("--kappa", type=float, default=None)
+    parser.add_argument(
+        "--receding-horizon",
+        type=int,
+        default=None,
+        help="Optional override for hierarchical_plan_config.receding_horizon (e.g. 1 for matched control)",
+    )
+    parser.add_argument("--eval-tag", default=None, help="Optional extra suffix for eval output directory")
     parser.add_argument("--use-wandb", action="store_true")
     parser.add_argument("--push-hf-repo", default=None)
     parser.add_argument("--python-exe", default=sys.executable)
@@ -558,7 +604,12 @@ def main() -> None:
         hf_token=hf_token,
     )
 
-    arm_spec = build_arm_spec(args.arm, args.levels, kappa=args.kappa)
+    arm_spec = build_arm_spec(
+        args.arm,
+        args.levels,
+        kappa=args.kappa,
+        receding_horizon=args.receding_horizon,
+    )
     tag = "smoke" if args.smoke_test else f"ep{args.max_epochs}"
     model_name = f"pusht5k_arm{args.arm}_l{args.levels}_{tag}"
     subdir = f"pusht5k/{model_name}/seed{args.seed}"
@@ -621,7 +672,13 @@ def main() -> None:
 
     # 4) Sharded Planning Evaluation
     num_eval = 2 if args.smoke_test else int(args.num_eval)
-    eval_out_dir = run_dir / f"eval_{arm_spec['eval_config']}"
+    eval_out_dir = resolve_eval_out_dir(
+        run_dir,
+        arm_spec,
+        kappa=args.kappa,
+        receding_horizon=args.receding_horizon,
+        eval_tag=args.eval_tag,
+    )
     run_sharded_eval(
         python_exe=args.python_exe,
         arm_spec=arm_spec,
@@ -645,6 +702,8 @@ def main() -> None:
             str(hjepa_home / "pusht_expert_val.h5"),
             "--output",
             str(xray_out),
+            "--planning-compute",
+            str(eval_out_dir / "planning_compute.json"),
             "--max-episodes",
             "8" if args.smoke_test else "25",
         ],

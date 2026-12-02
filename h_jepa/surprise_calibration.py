@@ -75,7 +75,12 @@ def calibrate_surprise_stats(
             level_info = model._collect_level_info(batch, 1)
             seq_len = level_info["pixels"].size(1)
             B = level_info["pixels"].size(0)
-            model._encode_level1(level_info, "pixels", range(seq_len))
+            valid_len = batch.get("valid_len", None)
+            valid_state_1 = None
+            if valid_len is not None:
+                vlen = torch.as_tensor(valid_len, device=device, dtype=torch.long).view(B)
+                valid_state_1 = torch.arange(seq_len, device=device)[None, :] < vlen[:, None]
+            model._encode_level1(level_info, "pixels", range(seq_len), valid_mask=valid_state_1)
 
             prev_emb = level_info["embed_1"]
             prev_act = level_info["action_1"]
@@ -90,11 +95,8 @@ def calibrate_surprise_stats(
             )  # (B, seq_len), u[:, 0] == 0
 
             u_steps = u_full[:, 1:]
-            valid_len = batch.get("valid_len", None)
-            if valid_len is not None:
-                vlen = torch.as_tensor(valid_len, device=device, dtype=torch.long).view(B)
-                t_idx = torch.arange(1, seq_len, device=device)[None, :]
-                valid_mask = t_idx < vlen[:, None]
+            if valid_state_1 is not None:
+                valid_mask = valid_state_1[:, 1:]
                 u_valid = u_steps[valid_mask]
             else:
                 u_valid = u_steps.reshape(-1)
@@ -127,8 +129,21 @@ def calibrate_surprise_stats(
     }
 
 
-def save_surprise_stats(stats: dict[str, Any], run_dir: str | Path) -> Path:
-    path = Path(run_dir) / SURPRISE_STATS_FILENAME
+def surprise_stats_filename(surprise_mode: str = "slow") -> str:
+    mode = str(surprise_mode or "slow").strip().lower()
+    if mode == "slow":
+        return SURPRISE_STATS_FILENAME
+    return f"surprise_stats_{mode}.json"
+
+
+def save_surprise_stats(
+    stats: dict[str, Any],
+    run_dir: str | Path,
+    *,
+    filename: str | None = None,
+) -> Path:
+    fname = filename or surprise_stats_filename(stats.get("surprise_mode", "slow"))
+    path = Path(run_dir) / fname
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(stats, indent=2))
@@ -141,9 +156,13 @@ def load_surprise_stats(path: str | Path) -> dict[str, Any]:
 
 
 class SurpriseCalibrationCallback(Callback):
-    """Calibrate and save validation slow-space surprise stats at end of training."""
+    """Calibrate and save validation slow-space surprise stats at end of training.
 
-    def __init__(self, run_dir: str | Path, val_loader, max_batches: int | None = None):
+    Caps default calibration at `max_batches=64` so Rank 0 finishes in ~10-15s
+    and never risks triggering a DDP teardown/barrier timeout on large val sets.
+    """
+
+    def __init__(self, run_dir: str | Path, val_loader, max_batches: int | None = 64):
         super().__init__()
         self.run_dir = Path(run_dir)
         self.val_loader = val_loader

@@ -344,11 +344,15 @@ def _eval_gd_landscape(
     horizon: int = 4,
     gd_steps: int = 40,
     num_trials: int = 8,
+    history_size: int = 1,
     planning_compute_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Audit GD planning landscape: cost_gt vs GD_final, init grad norm, direction cosine."""
+    """Audit GD planning landscape: cost_gt vs GD_final, init grad norm, direction cosine.
+
+    Uses `history_size=1` by default to match `JEPA.rollout`'s test-time planner dynamics.
+    """
     j1 = model.get_level(1)
-    c1 = int(getattr(j1, "predictor_history_size", 3))
+    hs = max(1, int(history_size))
     cost_gt_list, gd_init_list, gd_final_list, grad_norm_list, cos_list = [], [], [], [], []
 
     trials_done = 0
@@ -366,8 +370,8 @@ def _eval_gd_landscape(
             a_emb = j1.action_embed(a_seq)
             roll = z0
             for h in range(horizon):
-                z_ctx = roll[:, -c1:]
-                a_ctx = a_emb[:, max(0, h + 1 - c1) : h + 1]
+                z_ctx = roll[:, -hs:]
+                a_ctx = a_emb[:, max(0, h + 1 - hs) : h + 1]
                 z_p = j1.predict(z_ctx, a_ctx)[:, -1:]
                 roll = torch.cat([roll, z_p], dim=1)
             return F.mse_loss(roll[:, -1:], z_goal, reduction="sum")
@@ -490,6 +494,7 @@ def run_latent_xray(
     ckpt_path: str | Path,
     h5_path: str | Path,
     output_path: str | Path | None = None,
+    planning_compute_path: str | Path | None = None,
     device: str = "auto",
     frameskip: int = 5,
     max_episodes: int = 25,
@@ -547,6 +552,14 @@ def run_latent_xray(
             if "proprio" in non_pixel_cols:
                 pr_np = _normalize_col(non_pixel_cols["proprio"][frame_rows], artifact, "proprio")
                 proprio_t = torch.from_numpy(pr_np).to(dev)
+            elif "qpos" in non_pixel_cols and "qvel" in non_pixel_cols:
+                # Visual AntMaze merges qpos[:, 2:] + qvel into 27-d proprio.
+                pr_raw = np.concatenate(
+                    [non_pixel_cols["qpos"][frame_rows, 2:], non_pixel_cols["qvel"][frame_rows]],
+                    axis=-1,
+                )
+                pr_np = _normalize_col(pr_raw, artifact, "proprio")
+                proprio_t = torch.from_numpy(pr_np).to(dev)
 
             post_ep, pre_ep = _encode_level_frames(model, px_t, proprio=proprio_t)
             for lvl in range(1, model.num_levels + 1):
@@ -598,8 +611,11 @@ def run_latent_xray(
     )
 
     # 4) GD planning-landscape audit
-    compute_candidates = list(ckpt_path.parent.glob("**/planning_compute.json"))
-    planning_compute_path = compute_candidates[0] if compute_candidates else None
+    if planning_compute_path is not None:
+        resolved_compute_path: Path | None = Path(planning_compute_path).expanduser()
+    else:
+        compute_candidates = sorted(ckpt_path.parent.glob("**/planning_compute.json"))
+        resolved_compute_path = compute_candidates[0] if compute_candidates else None
     gd_landscape = _eval_gd_landscape(
         model,
         ep_post_by_level[1],
@@ -607,7 +623,7 @@ def run_latent_xray(
         device=dev,
         gd_steps=gd_steps,
         num_trials=gd_trials,
-        planning_compute_path=planning_compute_path,
+        planning_compute_path=resolved_compute_path,
     )
 
     # 5) Contact-surprise alignment
@@ -646,6 +662,7 @@ def main() -> None:
     parser.add_argument("--ckpt", required=True, help="Path to *_object.ckpt")
     parser.add_argument("--h5", required=True, help="Path to held-out validation HDF5")
     parser.add_argument("--output", default=None, help="Output JSON report path")
+    parser.add_argument("--planning-compute", default=None, help="Optional explicit planning_compute.json path")
     parser.add_argument("--device", default="auto", help="auto | cuda | cpu")
     parser.add_argument("--frameskip", type=int, default=5)
     parser.add_argument("--max-episodes", type=int, default=25)
@@ -658,6 +675,7 @@ def main() -> None:
         ckpt_path=args.ckpt,
         h5_path=args.h5,
         output_path=args.output,
+        planning_compute_path=args.planning_compute,
         device=args.device,
         frameskip=args.frameskip,
         max_episodes=args.max_episodes,

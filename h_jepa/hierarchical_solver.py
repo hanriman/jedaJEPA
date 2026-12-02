@@ -277,6 +277,13 @@ class HierarchicalSolver:
         obs_embeddings = self._encode_all_levels(info_dict=info_dict, key='pixels')
         goal_embeddings = self._encode_all_levels(info_dict=info_dict, key='goal')
 
+        if obs_embeddings['embed_1'].size(0) != 1:
+            raise ValueError(
+                "Elastic async replanning tracks per-episode elapsed chunk steps and "
+                "variable integer horizons; it requires num_envs == 1 "
+                f"(got {obs_embeddings['embed_1'].size(0)}). Run evaluation with eval.chunk_size=1."
+            )
+
         action_block = max(1, int(self._level_plan_config(1).action_block))
         rem_env_steps = max(1, int(eval_budget) - int(steps_taken))
         rem_l1_blocks = max(1, math.ceil(rem_env_steps / action_block))
@@ -377,7 +384,7 @@ class HierarchicalSolver:
                     level_info['goal_embed_0_in_upper_space'] = True
                     level_info['dense_upper_goal_projection'] = True
                     level_info['target_delta_t'] = int(handed_delta)
-                    this_level_anchored = False
+                    this_level_anchored = upper_anchored
 
                 result = self.level_solvers[level].solve(
                     info_dict=level_info,
@@ -833,6 +840,7 @@ class LevelCostModel(nn.Module):
             goal_level=goal_level,
             target_delta_t=info_dict.get("target_delta_t", None),
             prefix_actions=info_dict.get("prefix_actions", None),
+            schedule_len=info_dict.get("schedule_len", None),
         )
 
         cost_info = dict(info_dict)
@@ -854,6 +862,7 @@ class LevelCostModel(nn.Module):
         goal_level: int,
         target_delta_t: int | None = None,
         prefix_actions: torch.Tensor | None = None,
+        schedule_len: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Encode predicted latents (and candidate actions) up to the goal's level."""
         if not self.upper_models or not use_upper_space:
@@ -878,6 +887,7 @@ class LevelCostModel(nn.Module):
                 dense=dense,
                 target_delta_t=target_delta_t,
                 prefix_actions=prefix_actions,
+                schedule_len=schedule_len,
             )
         return pred_for_cost, action_for_cost
 
@@ -918,24 +928,28 @@ class LevelCostModel(nn.Module):
         dense: bool,
         target_delta_t: int | None = None,
         prefix_actions: torch.Tensor | None = None,
+        schedule_len: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Pool the candidate actions into the upper level's macro-actions.
 
         In elastic mode (`target_delta_t` set or elastic upper action_encoder), prepends
         any fixed `prefix_actions` (already executed in slots 0..e-1 during mid-chunk
-        suffix replanning), pads to `delta_max`, masks `j >= target_delta_t`, and
-        conditions `A^(l+1)` on `target_delta_t`.
+        suffix replanning), pads to `delta_max`, masks `j >= effective_delta_t`
+        (respecting per-candidate `schedule_len` when present), and conditions
+        `A^(l+1)` on the corresponding duration.
         """
         upper_model = self.upper_models[0]
         b, s = states.shape[:2]
 
         if target_delta_t is not None or getattr(upper_model, "elastic_enabled", False):
             cand_emb = self.model.action_embed(action_candidates)  # (B, S, H_cand, D_a)
+            pref_len = 0
             if prefix_actions is not None:
                 pref = prefix_actions.to(device=action_candidates.device, dtype=action_candidates.dtype).detach()
                 if pref.ndim == 3:
                     pref = pref.unsqueeze(1).expand(b, s, -1, -1)
                 pref_emb = self.model.action_embed(pref)
+                pref_len = int(pref_emb.size(-2))
                 full_emb = torch.cat([pref_emb, cand_emb], dim=-2)
             else:
                 full_emb = cand_emb
@@ -951,10 +965,22 @@ class LevelCostModel(nn.Module):
                 full_emb = torch.cat([full_emb, pad_tail], dim=-2)
 
             j_idx = torch.arange(delta_max, device=full_emb.device)
-            mask = (j_idx >= min(dt_val, delta_max)).view(1, 1, delta_max).expand(b * s, 1, delta_max)
+            if schedule_len is not None and torch.is_tensor(schedule_len):
+                slen = schedule_len.to(device=full_emb.device, dtype=torch.long)
+                if slen.ndim == 1:
+                    slen = slen.unsqueeze(0).expand(b, s)
+                elif slen.ndim == 2 and slen.size(0) == 1 and b > 1:
+                    slen = slen.expand(b, s)
+                eff_dt = (slen + pref_len).clamp(1, delta_max).reshape(b * s, 1)
+                mask = (j_idx.view(1, 1, delta_max) >= eff_dt.unsqueeze(-1))
+                dt_tensor = eff_dt
+            else:
+                eff_val = max(1, min(dt_val, delta_max))
+                mask = (j_idx >= eff_val).view(1, 1, delta_max).expand(b * s, 1, delta_max)
+                dt_tensor = torch.full((b * s, 1), dt_val, device=full_emb.device, dtype=torch.long)
+
             chunks = full_emb.reshape(b * s, 1, delta_max, full_emb.size(-1))
             chunks = chunks * (~mask).to(dtype=chunks.dtype).unsqueeze(-1)
-            dt_tensor = torch.full((b * s, 1), dt_val, device=full_emb.device, dtype=torch.long)
             pooled = upper_model.action_encoder(chunks, padding_mask=mask, delta_t=dt_tensor)
             return pooled.unflatten(0, (b, s))  # (B, S, 1, A_macro)
 

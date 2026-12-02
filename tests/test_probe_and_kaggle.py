@@ -19,6 +19,7 @@ from scripts.run_kaggle_pusht5k import (
     build_subprocess_env,
     build_train_command,
     export_clean_results_zip,
+    resolve_eval_out_dir,
 )
 from test_phase0_hardening import _make_synthetic_h5
 from test_phase3_planner import _build_populated_elastic_model
@@ -148,3 +149,22 @@ def test_kaggle_notebook_valid_json_and_python_syntax():
     for idx, cell in enumerate(code_cells):
         src = "".join(cell["source"])
         compile(src, f"kaggle_notebook_cell_{idx}", "exec")
+    # Ensure Cell 5 KAPPA_SWEEP forwards --smoke-test and --max-epochs.
+    last_cell_src = "".join(code_cells[-1]["source"])
+    assert "--smoke-test" in last_cell_src
+    assert "--max-epochs" in last_cell_src
+
+
+def test_kappa_sweep_and_receding_horizon_distinct_eval_dirs(tmp_path: Path):
+    spec3 = build_arm_spec("3", 3)
+    dirs = {
+        resolve_eval_out_dir(tmp_path, spec3, kappa=k)
+        for k in (None, float("-inf"), 1.0, 1.5, 2.0, 3.0, float("inf"))
+    }
+    assert len(dirs) == 7, f"Expected 7 distinct eval directories, got {dirs}"
+
+    spec1b_rh1 = build_arm_spec("1b", 3, receding_horizon=1)
+    assert "hierarchical_plan_config.receding_horizon=1" in spec1b_rh1["eval_overrides"]
+    d_default = resolve_eval_out_dir(tmp_path, spec1b_rh1)
+    d_rh1 = resolve_eval_out_dir(tmp_path, spec1b_rh1, receding_horizon=1)
+    assert d_default != d_rh1 and d_rh1.name.endswith("_rh1")

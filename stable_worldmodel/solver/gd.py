@@ -277,12 +277,49 @@ class GradientSolver(torch.nn.Module):
             upper_map.unsqueeze(0),
         )
 
+    @staticmethod
+    def _count_matmul_params(module: torch.nn.Module | None) -> int:
+        """Count 2D+ weight matrix parameters excluding lookup tables and 1D norms/biases."""
+        if module is None:
+            return 0
+        total = 0
+        for name, p in module.named_parameters():
+            if p.ndim < 2:
+                continue
+            if (
+                "pos_embedding" in name
+                or "delta_embed" in name
+                or name.endswith(".pos")
+                or name == "pos"
+            ):
+                continue
+            total += int(p.numel())
+        return total
+
     def _estimate_predictor_param_count(self) -> int:
         inner = getattr(self.model, 'model', self.model)
         pred = getattr(inner, 'predictor', None)
-        if pred is None:
-            return 0
-        return sum(p.numel() for p in pred.parameters())
+        return self._count_matmul_params(pred)
+
+    def _estimate_step_auxiliary_params(self, info_dict: dict) -> tuple[int, int]:
+        """Return (action_embed_params_per_step, upper_projection_params_per_iter)."""
+        inner = getattr(self.model, 'model', self.model)
+        act_emb_params = self._count_matmul_params(getattr(inner, 'action_embed', None))
+
+        upper_params = 0
+        upper_models = getattr(self.model, 'upper_models', None) or []
+        use_upper = bool(info_dict.get('goal_embed_0_in_upper_space', False))
+        if upper_models and use_upper:
+            goal_level = int(info_dict.get('goal_embed_0_level', getattr(inner, 'level', 1) + 1))
+            cur_level = int(getattr(inner, 'level', 1))
+            n_up = max(1, min(len(upper_models), goal_level - cur_level))
+            for idx in range(n_up):
+                upper_params += self._count_matmul_params(getattr(upper_models[idx], 'encoder', None))
+            if float(info_dict.get('action_cost_weight', 0.0)) != 0.0:
+                upper_params += self._count_matmul_params(
+                    getattr(upper_models[0], 'action_encoder', None)
+                )
+        return act_emb_params, upper_params
 
     @property
     def n_envs(self) -> int:
@@ -322,14 +359,32 @@ class GradientSolver(torch.nn.Module):
             std_map = std_map * self.var_scale
             init_actions = mean_map.expand(self._n_envs, -1, -1, -1).clone()
             if self.num_samples > 1:
-                init_actions[:, 1:] += (
-                    torch.randn(
-                        init_actions[:, 1:].shape,
-                        generator=self.torch_gen,
-                        device=self.device,
+                # Keep the first candidate of each distinct duration schedule at its exact
+                # prior mean so no single template (e.g. [2,2,2,2]) has an unfair init advantage.
+                mean_indices: list[int] = []
+                seen_rows: set[tuple[int, ...]] = set()
+                dt_cpu = delta_schedule.detach().cpu()
+                if dt_cpu.ndim == 3:
+                    dt_cpu = dt_cpu[0]
+                for s_idx in range(min(self.num_samples, int(dt_cpu.size(0)))):
+                    key = tuple(int(x) for x in dt_cpu[s_idx].tolist())
+                    if key not in seen_rows:
+                        seen_rows.add(key)
+                        mean_indices.append(s_idx)
+                noise_mask = torch.ones(self.num_samples, dtype=torch.bool, device=self.device)
+                if mean_indices:
+                    noise_mask[mean_indices] = False
+                else:
+                    noise_mask[0] = False
+                if noise_mask.any():
+                    init_actions[:, noise_mask] += (
+                        torch.randn(
+                            init_actions[:, noise_mask].shape,
+                            generator=self.torch_gen,
+                            device=self.device,
+                        )
+                        * std_map[:, noise_mask]
                     )
-                    * std_map[:, 1:]
-                )
             if hasattr(self, 'init') and self.init.shape == init_actions.shape:
                 self.init.copy_(init_actions)
             else:
@@ -577,7 +632,15 @@ class GradientSolver(torch.nn.Module):
         bwd_calls = total_iters * int(self.num_samples) * int(planning_horizon)
         hit_max = [int(it >= int(self.n_steps)) for it in per_env_iters]
         pred_params = self._estimate_predictor_param_count()
-        est_tflops = float((2 * fwd_calls + 4 * bwd_calls) * pred_params) / 1e12
+        act_emb_params, upper_proj_params = self._estimate_step_auxiliary_params(info_dict)
+        pred_flops = (2 * fwd_calls + 4 * bwd_calls) * pred_params
+        aux_step_flops = (2 * fwd_calls + 4 * bwd_calls) * act_emb_params
+        # Upper state/action projection runs once per sample per GD step (+ final eval pass).
+        upper_fwd = (total_iters + total_envs) * int(self.num_samples) * (int(planning_horizon) + 1)
+        upper_bwd = total_iters * int(self.num_samples) * (int(planning_horizon) + 1)
+        upper_flops = (2 * upper_fwd + 4 * upper_bwd) * upper_proj_params
+        pred_tflops = float(pred_flops) / 1e12
+        est_tflops = float(pred_flops + aux_step_flops + upper_flops) / 1e12
 
         self.solve_records.append({
             'level': int(getattr(self, 'level', 1)),
@@ -587,6 +650,7 @@ class GradientSolver(torch.nn.Module):
             'hit_max_iters': hit_max,
             'predictor_fwd_calls': fwd_calls,
             'predictor_bwd_calls': bwd_calls,
+            'predictor_tflops': pred_tflops,
             'estimated_tflops': est_tflops,
             'wall_clock': end_time - start_time,
             'wall_clock_per_env': per_env_time,

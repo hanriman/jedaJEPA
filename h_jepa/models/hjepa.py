@@ -191,13 +191,80 @@ class HJEPA(nn.Module):
 			needed = kept[level - 1] | {t * stride + k for t in needed for k in range(window)}
 		return crop_starts, sorted(needed)
 
-	def _encode_level1(self, info: dict, key: str, frame_indices) -> None:
+	def _encode_level1(
+		self,
+		info: dict,
+		key: str,
+		frame_indices,
+		valid_mask: torch.Tensor | None = None,
+	) -> None:
 		"""Run the level-1 encoder on the given frames (all of them when dense) and
 		scatter the results into zero-filled full-length embed_1 / pixel_embed_1 /
 		proprio_embed_1.
+		When `valid_mask` (B, T) is provided with padded frames, packs strictly
+		valid frames before running the encoder + BatchNorm1d projector so padded
+		frames never contaminate BatchNorm stats or waste ViT compute.
 		Actions are encoded on the full stream (cheap, and higher-level pooling
 		needs every chunk)."""
 		ref = info[key]
+		B, seq_len = ref.size(0), ref.size(1)
+
+		if valid_mask is not None:
+			vm = valid_mask.to(device=ref.device, dtype=torch.bool)
+			if not bool(vm.all().item()):
+				jepa1 = self.jepas[0]
+				n_valid = int(vm.sum().item())
+				if n_valid == 0:
+					# Preserve autograd graph with zero gradient and no BN stat update.
+					dummy_info = {key: ref[:1, :1]}
+					if "proprio" in info:
+						dummy_info["proprio"] = info["proprio"][:1, :1]
+					was_training = jepa1.encoder.training
+					jepa1.encoder.eval()
+					try:
+						enc_out = jepa1.encoder.encode_info(dummy_info, key=key, allow_cls_token=True)
+					finally:
+						jepa1.encoder.train(was_training)
+					for output_name in ("embed", "pixel_embed", "proprio_embed"):
+						val = enc_out.get(output_name)
+						if val is None:
+							continue
+						info[f"{output_name}_1"] = (
+							val.new_zeros(B, seq_len, *val.shape[1:]) + val.sum() * 0.0
+						)
+				else:
+					packed_info = {key: ref[vm].unsqueeze(0)}
+					if "proprio" in info:
+						packed_info["proprio"] = info["proprio"][vm].unsqueeze(0)
+					if n_valid == 1 and jepa1.encoder.training:
+						was_training = jepa1.encoder.training
+						jepa1.encoder.eval()
+						try:
+							enc_out = jepa1.encoder.encode_info(packed_info, key=key, allow_cls_token=True)
+						finally:
+							jepa1.encoder.train(was_training)
+					else:
+						enc_out = jepa1.encoder.encode_info(packed_info, key=key, allow_cls_token=True)
+					for output_name in ("embed", "pixel_embed", "proprio_embed"):
+						val = enc_out.get(output_name)
+						if val is None:
+							continue
+						full = val.new_zeros(B, seq_len, *val.shape[1:])
+						full[vm] = val
+						info[f"{output_name}_1"] = full
+
+				if "action" in info:
+					action_mask = info.get("action_mask")
+					if action_mask is None:
+						latent_actions = jepa1.action_encoder(info["action"])
+					else:
+						latent_actions = jepa1.action_encoder(info["action"], action_mask)
+					jepa1._update_latent_action_queue(
+						latent_actions, valid_mask=info.get("action_valid_mask")
+					)
+					info["action_1"] = jepa1.action_embed(latent_actions)
+				return
+
 		idx = torch.as_tensor(frame_indices, device=ref.device, dtype=torch.long)
 		sparse_info = dict(info)
 		sparse_info[key] = ref.index_select(1, idx)
@@ -206,7 +273,6 @@ class HJEPA(nn.Module):
 
 		level_out = self.jepas[0].encode(sparse_info, key=key)
 
-		seq_len = ref.size(1)
 		for output_name in ("embed", "pixel_embed", "proprio_embed"):
 			sparse = level_out.get(f"{output_name}_0")
 			if sparse is None:
@@ -691,7 +757,12 @@ class HJEPA(nn.Module):
 				)
 			else:
 				crop_starts, frame_indices = {}, range(seq_len)
-		self._encode_level1(level_info, "pixels", frame_indices)
+		self._encode_level1(
+			level_info,
+			"pixels",
+			frame_indices,
+			valid_mask=valid_states.get(1) if has_var_len else None,
+		)
 
 		delta_trans_map: dict[int, torch.Tensor] = {}
 		trans_weight_map: dict[int, torch.Tensor] = {}

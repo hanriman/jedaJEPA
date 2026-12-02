@@ -26,6 +26,7 @@ from surprise_calibration import (
     calibrate_surprise_stats,
     load_surprise_stats,
     save_surprise_stats,
+    surprise_stats_filename,
 )
 from utils import resolve_model_checkpoint_path
 
@@ -213,26 +214,32 @@ def _attach_surprise_calibration(cfg: DictConfig, model, solver) -> None:
     if not getattr(solver, "elastic_enabled", False):
         return
 
+    desired_mode = str(getattr(solver, "surprise_mode", "slow")).strip().lower()
     elastic_plan = cfg.get("elastic_plan", None) or {}
     explicit_path = elastic_plan.get("surprise_stats_path", None) if hasattr(elastic_plan, "get") else None
     stats_path = None
+    mode_filename = surprise_stats_filename(desired_mode)
     if explicit_path:
         stats_path = Path(explicit_path).expanduser()
     elif cfg.get("policy", None) not in (None, "random"):
         try:
             ckpt_path = resolve_model_checkpoint_path(cfg.policy, cfg.get("cache_dir"))
-            stats_path = ckpt_path.parent / SURPRISE_STATS_FILENAME
+            candidate_mode = ckpt_path.parent / mode_filename
+            candidate_default = ckpt_path.parent / SURPRISE_STATS_FILENAME
+            stats_path = candidate_mode if candidate_mode.exists() else candidate_default
         except FileNotFoundError:
             stats_path = None
 
     if stats_path is not None and stats_path.exists():
         stats = load_surprise_stats(stats_path)
-        solver.set_surprise_stats(
-            stats["mu_u2"], stats["sigma_u2"], stats.get("surprise_mode")
-        )
-        return
+        cached_mode = str(stats.get("surprise_mode", "slow")).strip().lower()
+        if explicit_path or cached_mode == desired_mode:
+            solver.set_surprise_stats(
+                stats["mu_u2"], stats["sigma_u2"], cached_mode
+            )
+            return
 
-    # Lazy calibration fallback on validation split when stats_path doesn't exist yet.
+    # Lazy calibration fallback on validation split when mode-matched stats do not exist yet.
     val_name = elastic_plan.get("val_dataset_name", None) if hasattr(elastic_plan, "get") else None
     if not val_name:
         ds_name = str(cfg.dataset.get("stats", cfg.eval.get("dataset_name", "")))
@@ -243,10 +250,26 @@ def _attach_surprise_calibration(cfg: DictConfig, model, solver) -> None:
         from data import Compose, get_column_normalizer_from_artifact
         from torch.utils.data import DataLoader
 
+        keys_to_merge = cfg.dataset.get("keys_to_merge", None)
+        keys_to_load = ["pixels", "action"]
+        keys_to_cache = ["action"]
+        needs_proprio = bool(
+            hasattr(model.get_level(1).encoder, "proprio_encoder")
+        )
+        if needs_proprio:
+            if keys_to_merge and "proprio" in keys_to_merge:
+                for col in cfg.dataset.get("keys_to_cache", []) or []:
+                    if col not in keys_to_cache:
+                        keys_to_cache.append(col)
+            else:
+                keys_to_load.append("proprio")
+                keys_to_cache.append("proprio")
+
         val_ds = swm.data.HDF5Dataset(
             val_name,
-            keys_to_load=["pixels", "action"],
-            keys_to_cache=["action"],
+            keys_to_load=keys_to_load,
+            keys_to_cache=keys_to_cache,
+            keys_to_merge=keys_to_merge if needs_proprio else None,
             cache_dir=cache_dir,
             level1={"frameskip": int(cfg.hierarchical_plan_config.level1.action_block), "num_steps": 4},
             variable_length=True,
@@ -259,18 +282,35 @@ def _attach_surprise_calibration(cfg: DictConfig, model, solver) -> None:
                 artifact = _load_policy_normalizer_artifact(cfg)
             except FileNotFoundError:
                 artifact = None
-        if artifact is not None and "action" in artifact.get("stats", {}):
-            val_ds.transform = Compose(
-                get_column_normalizer_from_artifact(artifact, "action", "action")
-            )
-        val_loader = DataLoader(val_ds, batch_size=32, shuffle=False, num_workers=0)
-        stats = calibrate_surprise_stats(model, val_loader, max_batches=20)
+        if artifact is not None:
+            transforms_list = []
+            for col in ("action", "proprio"):
+                if col in artifact.get("stats", {}) and col in val_ds.column_names:
+                    transforms_list.append(
+                        get_column_normalizer_from_artifact(artifact, col, col)
+                    )
+            if transforms_list:
+                val_ds.transform = Compose(*transforms_list)
+        # Shuffle with a fixed seed so max_batches spans the full validation episode distribution.
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=32,
+            shuffle=True,
+            generator=torch.Generator().manual_seed(0),
+            num_workers=0,
+        )
+        stats = calibrate_surprise_stats(
+            model,
+            val_loader,
+            max_batches=64,
+            surprise_mode=desired_mode,
+        )
         solver.set_surprise_stats(
-            stats["mu_u2"], stats["sigma_u2"], stats.get("surprise_mode")
+            stats["mu_u2"], stats["sigma_u2"], stats.get("surprise_mode", desired_mode)
         )
         if stats_path is not None:
             try:
-                save_surprise_stats(stats, stats_path.parent)
+                save_surprise_stats(stats, stats_path.parent, filename=mode_filename)
             except Exception:
                 pass
 
@@ -650,6 +690,12 @@ def run_planning_eval(
         import json
         (resolved_results_dir / "planning_compute.json").write_text(
             json.dumps(solve_records)
+        )
+    replan_records = pop_replan_records(getattr(policy, "solver", None))
+    if replan_records:
+        import json
+        (resolved_results_dir / "replan_telemetry.json").write_text(
+            json.dumps(replan_records)
         )
 
     return metrics_to_save

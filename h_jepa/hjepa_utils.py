@@ -166,41 +166,63 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             tf_weights = trans_weight
         elif rollout_n == 1:
             dt_in = None if delta_trans is None else delta_trans[:, :history_size]
+            tf_mask = None if valid_trans is None else valid_trans[:, :history_size]
+            tf_weights = None if trans_weight is None else trans_weight[:, :history_size]
             teacher_pred = (
-                jepa.predict(emb[:, :history_size], act_emb[:, :history_size], delta_t=dt_in)
+                jepa.predict(
+                    emb[:, :history_size],
+                    act_emb[:, :history_size],
+                    delta_t=dt_in,
+                    valid_mask=tf_mask,
+                )
                 if dt_in is not None
-                else jepa.predict(emb[:, :history_size], act_emb[:, :history_size])
+                else jepa.predict(
+                    emb[:, :history_size],
+                    act_emb[:, :history_size],
+                    valid_mask=tf_mask,
+                )
             )
             pred_emb = teacher_pred
             tgt_emb = emb[:, 1 : history_size + 1]
-            tf_mask = None if valid_trans is None else valid_trans[:, :history_size]
-            tf_weights = None if trans_weight is None else trans_weight[:, :history_size]
         else:
             dt_in = None if delta_trans is None else delta_trans[:, :history_size]
+            tf_mask = None if valid_trans is None else valid_trans[:, :history_size]
+            tf_weights = None if trans_weight is None else trans_weight[:, :history_size]
             teacher_pred = (
-                jepa.predict(emb[:, :history_size], act_emb[:, :history_size], delta_t=dt_in)
+                jepa.predict(
+                    emb[:, :history_size],
+                    act_emb[:, :history_size],
+                    delta_t=dt_in,
+                    valid_mask=tf_mask,
+                )
                 if dt_in is not None
-                else jepa.predict(emb[:, :history_size], act_emb[:, :history_size])
+                else jepa.predict(
+                    emb[:, :history_size],
+                    act_emb[:, :history_size],
+                    valid_mask=tf_mask,
+                )
             )
             rollout = emb[:, :history_size]
             for step in range(rollout_n):
                 dt_step = None if delta_trans is None else delta_trans[:, step : step + history_size]
+                step_mask = None if valid_trans is None else valid_trans[:, step : step + history_size]
                 pred_step = (
                     jepa.predict(
                         rollout[:, -history_size:],
                         act_emb[:, step : step + history_size],
                         delta_t=dt_step,
+                        valid_mask=step_mask,
                     )[:, -1:]
                     if dt_step is not None
                     else jepa.predict(
-                        rollout[:, -history_size:], act_emb[:, step : step + history_size]
+                        rollout[:, -history_size:],
+                        act_emb[:, step : step + history_size],
+                        valid_mask=step_mask,
                     )[:, -1:]
                 )
                 rollout = torch.cat([rollout, pred_step], dim=1)
             pred_emb = rollout[:, history_size:]
             tgt_emb = emb[:, history_size : history_size + rollout_n]
-            tf_mask = None if valid_trans is None else valid_trans[:, :history_size]
-            tf_weights = None if trans_weight is None else trans_weight[:, :history_size]
 
         rollout_mask = (
             None
