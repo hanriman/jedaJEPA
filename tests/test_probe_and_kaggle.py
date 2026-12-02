@@ -90,6 +90,15 @@ def test_kaggle_arm_specs_and_hydra_configs_exist():
 
 
 def test_kaggle_nccl_hygiene_and_clean_zip_export(tmp_path: Path, monkeypatch):
+    # Make test hermetic even when launched inside a Kaggle/PCIe runner env that already sets NCCL_*.
+    for var in (
+        "NCCL_P2P_DISABLE",
+        "NCCL_SHM_DISABLE",
+        "NCCL_IB_DISABLE",
+        "TORCH_NCCL_ASYNC_ERROR_HANDLING",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
     # Ensure expandable_segments:True is stripped under multi-GPU DDP!
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     env_2gpu = build_subprocess_env(
