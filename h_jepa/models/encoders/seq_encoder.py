@@ -50,17 +50,34 @@ class SequenceEncoder(nn.Module):
         dropout: float = 0.1,
         max_chunk: int = 15,
         norm_first: bool = True,
+        delta_min: int | None = None,
+        delta_max: int | None = None,
     ):
         super().__init__()
 
-        self.max_chunk = max_chunk
+        self.delta_min = None if delta_min is None else int(delta_min)
+        self.delta_max = None if delta_max is None else int(delta_max)
+        if self.delta_max is not None:
+            max_chunk = max(int(max_chunk), self.delta_max)
+        self.max_chunk = int(max_chunk)
         self.output_dim = output_dim
         self.input_dim = input_dim
 
         self.step_mlp = PerStepMLP(input_dim=input_dim, d_model=d_model)
 
-        self.pos = nn.Parameter(torch.zeros(max_chunk + 1, d_model))
+        self.pos = nn.Parameter(torch.zeros(self.max_chunk + 1, d_model))
         nn.init.trunc_normal_(self.pos, std=0.02)
+
+        if self.delta_min is not None and self.delta_max is not None:
+            num_deltas = self.delta_max - self.delta_min + 1
+            if num_deltas < 1:
+                raise ValueError(
+                    f"delta_max ({self.delta_max}) must be >= delta_min ({self.delta_min})"
+                )
+            self.delta_embed = nn.Embedding(num_deltas, d_model)
+            nn.init.trunc_normal_(self.delta_embed.weight, std=0.02)
+        else:
+            self.delta_embed = None
 
         enc_layer = nn.TransformerEncoderLayer(
             d_model=d_model,
@@ -85,12 +102,15 @@ class SequenceEncoder(nn.Module):
         self,
         inputs: torch.Tensor,
         padding_mask: torch.Tensor = None,
+        delta_t: torch.Tensor | None = None,
     ):
         """
         Args:
             inputs: Tensor of shape (B, T, L, input_dim)
             padding_mask: Bool tensor of shape (B, T, L), where True = padding;
                 None means every position is valid.
+            delta_t: Optional integer tensor of shape (B, T) with span durations
+                in [delta_min, delta_max].
 
         Returns:
             z: (B, T, output_dim)
@@ -118,7 +138,21 @@ class SequenceEncoder(nn.Module):
         src_key_padding_mask = torch.cat([pad_cls, m], dim=1)
 
         y = self.encoder(x, src_key_padding_mask=src_key_padding_mask)
-        out = self.head(y[:, 0, :])
+        pooled = y[:, 0, :]
+        if self.delta_embed is not None:
+            if delta_t is None:
+                # Infer duration from non-padded count when caller omits explicit delta_t.
+                inferred = (~m).sum(dim=-1).long()
+                dt_idx = (inferred - self.delta_min).clamp(
+                    0, self.delta_max - self.delta_min
+                )
+            else:
+                dt_idx = (delta_t.reshape(B * T).long() - self.delta_min).clamp(
+                    0, self.delta_max - self.delta_min
+                )
+            pooled = pooled + self.delta_embed(dt_idx)
+
+        out = self.head(pooled)
 
         z = self.final_ln(out)
         z = z.view(B, T, -1)

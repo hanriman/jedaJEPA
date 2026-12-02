@@ -13,7 +13,7 @@ class HJEPA(nn.Module):
 			jepas[1] is level 2, etc.
 	"""
 
-	def __init__(self, jepas: Sequence[nn.Module]):
+	def __init__(self, jepas: Sequence[nn.Module], elastic_cfg: dict | None = None):
 		super().__init__()
 
 		if not isinstance(jepas, Sequence):
@@ -30,6 +30,26 @@ class HJEPA(nn.Module):
 
 		# ModuleList ensures every JEPA is registered as a submodule.
 		self.jepas = nn.ModuleList(jepas)
+		self.elastic_cfg = dict(elastic_cfg) if elastic_cfg is not None else {}
+		self.elastic_enabled = bool(self.elastic_cfg.get("enabled", False))
+
+		# Register fixed-shape per-duration surprise EMA buffers for upper levels (l >= 3)
+		# so checkpoints and DDP broadcast_buffers=True preserve them cleanly.
+		if self.elastic_enabled:
+			for level in range(3, self.num_levels + 1):
+				prev_jepa = self.jepas[level - 2]
+				if getattr(prev_jepa, "elastic_enabled", False):
+					n_prev = prev_jepa.delta_max - prev_jepa.delta_min + 1
+					self.register_buffer(
+						f"surprise_ema_l{level}",
+						torch.ones(n_prev, dtype=torch.float32),
+						persistent=True,
+					)
+					self.register_buffer(
+						f"surprise_ema_init_l{level}",
+						torch.zeros(n_prev, dtype=torch.bool),
+						persistent=True,
+					)
 
 	@property
 	def num_levels(self) -> int:
@@ -304,7 +324,341 @@ class HJEPA(nn.Module):
 		if torch.is_tensor(cropped_vs):
 			output[f"valid_trans_{level}"] = cropped_vs[:, :-1] & cropped_vs[:, 1:]
 
-	def encode_hierarchical(self, info: dict, sparse_level1_encode: bool = True) -> dict:
+	def current_eta(self, global_step: int | None = None) -> float:
+		"""Compute current surprise-sampling mixture weight eta with linear warmup."""
+		if not self.elastic_enabled:
+			return 0.0
+		eta_target = float(self.elastic_cfg.get("eta_target", 0.7))
+		if eta_target <= 0.0:
+			return 0.0
+		if global_step is None:
+			return eta_target
+		w_start = int(self.elastic_cfg.get("eta_warmup_start", 1000))
+		w_end = int(self.elastic_cfg.get("eta_warmup_end", 2500))
+		step = int(global_step)
+		if step < w_start:
+			return 0.0
+		if w_end <= w_start or step >= w_end:
+			return eta_target
+		return eta_target * float(step - w_start) / float(w_end - w_start)
+
+	def _elastic_level_cfg(self, level: int) -> dict:
+		per_level = self.elastic_cfg.get("levels", {}) or {}
+		cfg = dict(per_level.get(f"level{level}", {}) or per_level.get(level, {}) or {})
+		jepa = self.jepas[level - 1]
+		delta_min = int(cfg.get("delta_min", getattr(jepa, "delta_min", None) or 2))
+		delta_max = int(cfg.get("delta_max", getattr(jepa, "delta_max", None) or (4 if level == 2 else 3)))
+		# Default slot budgets matching Section 3.2:
+		# L=2: (13, 4); L=3: (25, 10, 4); L=4: (49, 18, 8, 4)
+		default_slots_map = {
+			(2, 2): 4,
+			(3, 2): 10,
+			(3, 3): 4,
+			(4, 2): 18,
+			(4, 3): 8,
+			(4, 4): 4,
+		}
+		default_slots = default_slots_map.get((self.num_levels, level), int(getattr(jepa, "target_length", 4) or 4))
+		num_slots = int(cfg.get("num_slots", default_slots))
+		dw_cfg = cfg.get("duration_weighted_mse", self.elastic_cfg.get("duration_weighted_mse", "auto"))
+		if isinstance(dw_cfg, str) and dw_cfg.lower() == "auto":
+			duration_weighted = delta_min == 1
+		else:
+			duration_weighted = bool(dw_cfg)
+		return {
+			"delta_min": delta_min,
+			"delta_max": delta_max,
+			"num_slots": num_slots,
+			"duration_weighted": duration_weighted,
+		}
+
+	@torch.no_grad()
+	def compute_slow_surprise(
+		self,
+		*,
+		level: int,
+		prev_emb: torch.Tensor,
+		prev_act: torch.Tensor,
+		prev_delta_trans: torch.Tensor | None = None,
+		prev_valid_trans: torch.Tensor | None = None,
+		prev_pixel_emb: torch.Tensor | None = None,
+		prev_proprio_emb: torch.Tensor | None = None,
+		surprise_mode: str | None = None,
+		update_ema: bool | None = None,
+	) -> torch.Tensor:
+		"""Compute strictly causal, stop-gradient slow-space surprise u_t^(level)
+		of shape (B, L_prev) where index 0 is 0.0 and index t >= 1 measures
+		||sg[E^(l)(z_t^(l-1)) - E^(l)(z_hat_t^(l-1))]||_2 (normalized by per-duration
+		EMA for l >= 3).
+		"""
+		prev_jepa = self.jepas[level - 2]
+		upper_jepa = self.jepas[level - 1]
+		mode = str(surprise_mode or self.elastic_cfg.get("surprise_mode", "slow")).lower()
+		B, L_prev, _ = prev_emb.shape
+		if L_prev <= 1:
+			return prev_emb.new_zeros(B, L_prev, dtype=torch.float32)
+
+		z_hat = prev_jepa.predict_one_step_sliding(
+			prev_emb.detach(),
+			prev_act.detach(),
+			delta_t=None if prev_delta_trans is None else prev_delta_trans.detach(),
+		)  # (B, L_prev - 1, D)
+		z_true = prev_emb[:, 1:].detach()
+
+		if mode == "raw":
+			u_steps = (z_true.float() - z_hat.float()).norm(p=2, dim=-1)
+		else:
+			was_training = upper_jepa.encoder.training
+			upper_jepa.encoder.eval()
+			try:
+				input_key = self._get_level_input_key(level)
+				if self._level_uses_proprio(level) and prev_pixel_emb is not None and prev_proprio_emb is not None:
+					px_dim = prev_pixel_emb.size(-1)
+					true_info = {
+						input_key: prev_pixel_emb[:, 1:].detach(),
+						upper_jepa.encoder.proprio_key: prev_proprio_emb[:, 1:].detach(),
+					}
+					hat_info = {
+						input_key: z_hat[..., :px_dim],
+						upper_jepa.encoder.proprio_key: z_hat[..., px_dim:],
+					}
+				else:
+					true_info = {input_key: z_true}
+					hat_info = {input_key: z_hat}
+
+				e_true = upper_jepa.encoder.encode_info(true_info, key=input_key)["embed"].reshape(B, L_prev - 1, -1)
+				e_hat = upper_jepa.encoder.encode_info(hat_info, key=input_key)["embed"].reshape(B, L_prev - 1, -1)
+				u_steps = (e_true.float() - e_hat.float()).norm(p=2, dim=-1)
+			finally:
+				upper_jepa.encoder.train(was_training)
+
+		# Per-duration EMA normalization for deeper transitions (level >= 3).
+		ema_name = f"surprise_ema_l{level}"
+		init_name = f"surprise_ema_init_l{level}"
+		if level >= 3 and prev_delta_trans is not None and hasattr(self, ema_name):
+			ema_buf = getattr(self, ema_name)
+			init_buf = getattr(self, init_name)
+			prev_dmin = int(getattr(prev_jepa, "delta_min", 2))
+			prev_dmax = int(getattr(prev_jepa, "delta_max", prev_dmin + ema_buf.numel() - 1))
+			dt_idx = (prev_delta_trans[:, : L_prev - 1].long() - prev_dmin).clamp(0, prev_dmax - prev_dmin)
+
+			do_update = self.training if update_ema is None else bool(update_ema)
+			if do_update:
+				decay = float(self.elastic_cfg.get("ema_decay", 0.99))
+				vt = (
+					torch.ones_like(dt_idx, dtype=torch.bool)
+					if prev_valid_trans is None
+					else prev_valid_trans[:, : L_prev - 1].bool()
+				)
+				for idx in range(ema_buf.numel()):
+					sel = vt & (dt_idx == idx)
+					if sel.any():
+						batch_mean = u_steps[sel].mean()
+						if not bool(init_buf[idx].item()):
+							ema_buf[idx] = batch_mean.clamp_min(1e-4)
+							init_buf[idx] = True
+						else:
+							ema_buf[idx] = decay * ema_buf[idx] + (1.0 - decay) * batch_mean.clamp_min(1e-4)
+
+			denom = ema_buf[dt_idx].clamp_min(1e-4)
+			u_steps = u_steps / (denom + 1e-6)
+
+		u_full = u_steps.new_zeros(B, L_prev)
+		u_full[:, 1:] = u_steps
+		return u_full
+
+	@torch.no_grad()
+	def _sample_elastic_segments(
+		self,
+		*,
+		u_tilde: torch.Tensor,
+		prev_valid_len: torch.Tensor,
+		num_slots: int,
+		delta_min: int,
+		delta_max: int,
+		eta: float,
+		tau_surp: float,
+	) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+		"""Sample fixed-shape rectangular boundary indices t_0 < ... < t_{n_l-1}."""
+		B, L_prev = u_tilde.shape
+		device = u_tilde.device
+		K = delta_max - delta_min + 1
+		d_grid = torch.arange(delta_min, delta_max + 1, device=device, dtype=torch.long)
+
+		t_slots = torch.zeros(B, num_slots, device=device, dtype=torch.long)
+		delta_trans = torch.full((B, num_slots - 1), delta_min, device=device, dtype=torch.long)
+		valid_state = torch.zeros(B, num_slots, device=device, dtype=torch.bool)
+		valid_trans = torch.zeros(B, num_slots - 1, device=device, dtype=torch.bool)
+
+		valid_state[:, 0] = prev_valid_len > 0
+
+		for k in range(num_slots - 1):
+			t_cur = t_slots[:, k]  # (B,)
+			cand_t = t_cur[:, None] + d_grid[None, :]  # (B, K)
+			cand_valid = (cand_t < prev_valid_len[:, None]) & valid_state[:, k : k + 1]
+			any_valid = cand_valid.any(dim=1)  # (B,)
+
+			if K == 1:
+				chosen_idx = torch.zeros(B, device=device, dtype=torch.long)
+			else:
+				valid_f = cand_valid.to(dtype=torch.float32)
+				p_unif = valid_f / valid_f.sum(dim=1, keepdim=True).clamp_min(1.0)
+				if eta > 0.0:
+					cand_u = torch.gather(u_tilde, 1, cand_t.clamp(max=L_prev - 1))
+					logits = (cand_u / max(float(tau_surp), 1e-4)).masked_fill(~cand_valid, -1e9)
+					p_surp = torch.softmax(logits, dim=-1) * valid_f
+					p_surp = p_surp / p_surp.sum(dim=1, keepdim=True).clamp_min(1e-8)
+					probs = (1.0 - float(eta)) * p_unif + float(eta) * p_surp
+				else:
+					probs = p_unif
+				# Safe fallback distribution for invalid rows (will be masked out).
+				fallback = torch.zeros_like(probs)
+				fallback[:, 0] = 1.0
+				probs = torch.where(any_valid[:, None], probs, fallback)
+				probs = probs / probs.sum(dim=1, keepdim=True).clamp_min(1e-8)
+				chosen_idx = torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+			d_chosen = d_grid[chosen_idx]
+			d_final = torch.where(any_valid, d_chosen, torch.full_like(d_chosen, delta_min))
+			t_next = torch.where(any_valid, t_cur + d_final, t_cur)
+
+			t_slots[:, k + 1] = t_next
+			delta_trans[:, k] = d_final
+			valid_trans[:, k] = any_valid
+			valid_state[:, k + 1] = any_valid
+
+		return t_slots, delta_trans, valid_state, valid_trans
+
+	def _gather_along_time(self, tensor: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+		"""Gather tensor (B, T, ...) at indices (B, N) along dim=1."""
+		B, N = indices.shape
+		view_shape = (B, N) + (1,) * (tensor.ndim - 2)
+		expand_shape = (B, N) + tuple(tensor.shape[2:])
+		return torch.gather(tensor, 1, indices.view(*view_shape).expand(*expand_shape))
+
+	def _encode_elastic_upper_level(
+		self,
+		level_info: dict,
+		*,
+		level: int,
+		prev_valid_state: torch.Tensor,
+		prev_valid_trans: torch.Tensor,
+		prev_delta_trans: torch.Tensor | None,
+		eta: float,
+		tau_surp: float,
+	) -> dict:
+		"""Run causal slow-space surprise scoring, rectangular segment sampling,
+		pointwise state encoding, and variable-span masked action pooling for level >= 2."""
+		jepa = self.jepas[level - 1]
+		el_cfg = self._elastic_level_cfg(level)
+		delta_min = el_cfg["delta_min"]
+		delta_max = el_cfg["delta_max"]
+		num_slots = el_cfg["num_slots"]
+
+		prev_emb = level_info[f"embed_{level - 1}"]
+		prev_act = level_info[f"action_{level - 1}"]
+		B, L_prev = prev_emb.shape[:2]
+		device = prev_emb.device
+
+		# 1) Parameter-free causal surprise (no_grad, sliding width c_{l-1} = 3)
+		u_tilde = self.compute_slow_surprise(
+			level=level,
+			prev_emb=prev_emb,
+			prev_act=prev_act,
+			prev_delta_trans=prev_delta_trans,
+			prev_valid_trans=prev_valid_trans,
+			prev_pixel_emb=level_info.get(f"pixel_embed_{level - 1}"),
+			prev_proprio_emb=level_info.get(f"proprio_embed_{level - 1}"),
+		)
+
+		# 2) Rectangular surprise-biased segment sampling
+		prev_valid_len = prev_valid_state.sum(dim=1).long()
+		t_slots, delta_trans, valid_state, valid_trans = self._sample_elastic_segments(
+			u_tilde=u_tilde,
+			prev_valid_len=prev_valid_len,
+			num_slots=num_slots,
+			delta_min=delta_min,
+			delta_max=delta_max,
+			eta=eta,
+			tau_surp=tau_surp,
+		)
+
+		# 3) Gather boundary states and run unchanged pointwise state encoder (w_l = 1)
+		input_key = self._get_level_input_key(level)
+		state_info = {
+			input_key: self._gather_along_time(level_info[input_key], t_slots),
+		}
+		if self._level_uses_proprio(level):
+			state_info[jepa.encoder.proprio_key] = self._gather_along_time(
+				level_info[f"proprio_embed_{level - 1}"], t_slots
+			)
+
+		enc_out = jepa.encoder.encode_info(state_info, key=input_key, allow_cls_token=True)
+		out: dict = {}
+		for output_name, val in enc_out.items():
+			out[f"{output_name}_{level}"] = val.reshape(B, num_slots, *val.shape[1:])
+
+		# Gather auxiliary probe target streams ("*_level{level-1}") to "*_level{level}".
+		prev_suffix = f"_level{level - 1}"
+		for info_key, value in list(level_info.items()):
+			if (
+				info_key.startswith("action")
+				or info_key.startswith("embed_")
+				or info_key.startswith("pixel_embed_")
+				or info_key.startswith("proprio_embed_")
+				or info_key.startswith("proprio_input")
+			):
+				continue
+			if not torch.is_tensor(value) or value.ndim < 3 or value.size(1) != L_prev:
+				continue
+			if info_key.endswith(prev_suffix):
+				base_key = info_key[: -len(prev_suffix)]
+				out[f"{base_key}_level{level}"] = self._gather_along_time(value, t_slots)
+
+		# 4) Gather padded variable-span action slices (B, num_slots, delta_max, D_a)
+		# Transitions 0..num_slots-2 use [t_slots[:, k], ..., t_slots[:, k] + delta_trans[:, k] - 1].
+		# Terminal slot num_slots-1 is a padded dummy slot (never scored or queued).
+		dt_full = torch.cat(
+			[delta_trans, torch.full((B, 1), delta_min, device=device, dtype=torch.long)],
+			dim=1,
+		)  # (B, num_slots)
+		j_offsets = torch.arange(delta_max, device=device, dtype=torch.long)  # (delta_max,)
+		act_idx = t_slots[:, :, None] + j_offsets[None, None, :]  # (B, num_slots, delta_max)
+		in_bounds = act_idx < L_prev
+		padding_mask = (j_offsets[None, None, :] >= dt_full[:, :, None]) | (~in_bounds)
+		# Ensure at least position 0 is unmasked for safe attention even on dummy/invalid slots.
+		padding_mask[:, :, 0] = False
+		act_idx_clamped = act_idx.clamp(max=L_prev - 1)
+
+		act_flat_idx = act_idx_clamped.reshape(B, num_slots * delta_max)
+		act_chunks = self._gather_along_time(prev_act, act_flat_idx).reshape(
+			B, num_slots, delta_max, prev_act.size(-1)
+		)
+		act_chunks = act_chunks * (~padding_mask).to(dtype=act_chunks.dtype).unsqueeze(-1)
+
+		latent_actions = jepa.action_encoder(
+			act_chunks, padding_mask=padding_mask, delta_t=dt_full
+		)
+		jepa._update_latent_action_queue(
+			latent_actions, valid_mask=valid_trans, delta_t=delta_trans
+		)
+		out[f"action_{level}"] = jepa.action_embed(latent_actions)
+		out[f"valid_state_{level}"] = valid_state
+		out[f"valid_trans_{level}"] = valid_trans
+		out[f"delta_trans_{level}"] = delta_trans
+		out[f"t_slots_{level}"] = t_slots
+		out[f"surprise_{level}"] = u_tilde
+		if el_cfg["duration_weighted"]:
+			mean_d = 0.5 * float(delta_min + delta_max)
+			out[f"trans_weight_{level}"] = delta_trans.to(dtype=torch.float32) / mean_d
+		return out
+
+	def encode_hierarchical(
+		self,
+		info: dict,
+		sparse_level1_encode: bool = True,
+		global_step: int | None = None,
+	) -> dict:
 		"""Encode the level-1 sequence ("pixels_level1", "action_level1") through
 		all levels and randomly crop each level's outputs to its target length."""
 		level_info = self._collect_level_info(info, 1)
@@ -315,15 +669,18 @@ class HJEPA(nn.Module):
 		B = level_info["pixels"].size(0)
 		device = level_info["pixels"].device
 		valid_len = info.get("valid_len", None)
-		has_var_len = valid_len is not None
+		has_var_len = valid_len is not None or self.elastic_enabled
 
 		if has_var_len:
-			valid_len_t = torch.as_tensor(valid_len, device=device, dtype=torch.long).view(B)
+			if valid_len is None:
+				valid_len_t = torch.full((B,), seq_len, device=device, dtype=torch.long)
+			else:
+				valid_len_t = torch.as_tensor(valid_len, device=device, dtype=torch.long).view(B)
 			valid_states = {
 				1: torch.arange(seq_len, device=device)[None, :] < valid_len_t[:, None]
 			}
 			valid_trans = {1: valid_states[1][:, :-1] & valid_states[1][:, 1:]}
-			# Variable-length clips need dense valid frames for per-sample bounded crops.
+			# Variable-length / elastic clips need dense Level-1 encodings for causal surprise & bounded crops.
 			crop_starts, frame_indices = {}, range(seq_len)
 		else:
 			valid_states = {}
@@ -336,8 +693,43 @@ class HJEPA(nn.Module):
 				crop_starts, frame_indices = {}, range(seq_len)
 		self._encode_level1(level_info, "pixels", frame_indices)
 
+		delta_trans_map: dict[int, torch.Tensor] = {}
+		trans_weight_map: dict[int, torch.Tensor] = {}
+		t_slots_map: dict[int, torch.Tensor] = {}
+		surprise_map: dict[int, torch.Tensor] = {}
+
+		eta = self.current_eta(global_step)
+		tau_surp = float(self.elastic_cfg.get("tau_surp", 0.5))
+
 		for level in range(2, self.num_levels + 1):
 			jepa = self.jepas[level - 1]
+			if self.elastic_enabled and getattr(jepa, "elastic_enabled", False):
+				el_out = self._encode_elastic_upper_level(
+					level_info,
+					level=level,
+					prev_valid_state=valid_states[level - 1],
+					prev_valid_trans=valid_trans[level - 1],
+					prev_delta_trans=delta_trans_map.get(level - 1),
+					eta=eta,
+					tau_surp=tau_surp,
+				)
+				for k, v in el_out.items():
+					if k == f"valid_state_{level}":
+						valid_states[level] = v
+					elif k == f"valid_trans_{level}":
+						valid_trans[level] = v
+					elif k == f"delta_trans_{level}":
+						delta_trans_map[level] = v
+					elif k == f"trans_weight_{level}":
+						trans_weight_map[level] = v
+					elif k == f"t_slots_{level}":
+						t_slots_map[level] = v
+					elif k == f"surprise_{level}":
+						surprise_map[level] = v
+					else:
+						level_info[k] = v
+				continue
+
 			level_info["action"] = level_info[f"action_{level - 1}"]
 			if self._level_uses_proprio(level):
 				level_info[jepa.encoder.proprio_key] = level_info[f"proprio_embed_{level - 1}"]
@@ -347,7 +739,6 @@ class HJEPA(nn.Module):
 				prev_vs = valid_states[level - 1]
 				prev_len = prev_vs.size(1)
 				starts = torch.arange(0, prev_len - window + 1, stride, device=device)
-				# State slot k is valid iff all frames in its window [start, start+window-1] are valid.
 				prev_vlen = prev_vs.sum(dim=1)
 				vs_l = (starts[None, :] + window - 1) < prev_vlen[:, None]
 				vt_l = vs_l[:, :-1] & vs_l[:, 1:]
@@ -381,6 +772,14 @@ class HJEPA(nn.Module):
 			for level in range(1, self.num_levels + 1):
 				output[f"valid_state_{level}"] = valid_states[level]
 				output[f"valid_trans_{level}"] = valid_trans[level]
+				if level in delta_trans_map:
+					output[f"delta_trans_{level}"] = delta_trans_map[level]
+				if level in trans_weight_map:
+					output[f"trans_weight_{level}"] = trans_weight_map[level]
+				if level in t_slots_map:
+					output[f"t_slots_{level}"] = t_slots_map[level]
+				if level in surprise_map:
+					output[f"surprise_{level}"] = surprise_map[level]
 
 		for level in range(1, self.num_levels + 1):
 			target_len = getattr(self.jepas[level - 1], "target_length", None)

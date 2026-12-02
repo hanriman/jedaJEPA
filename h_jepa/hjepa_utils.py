@@ -128,7 +128,16 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     """Encode HJEPA inputs, predict next states, and compute per-level losses."""
     normalize_batch(batch)
 
-    output = self.model.encode_hierarchical(batch)
+    trainer = getattr(self, "_trainer", None)
+    global_step = (
+        int(getattr(trainer, "global_step", 0))
+        if trainer is not None
+        else getattr(self, "global_step", None)
+    )
+    if getattr(self.model, "elastic_enabled", False):
+        output = self.model.encode_hierarchical(batch, global_step=global_step)
+    else:
+        output = self.model.encode_hierarchical(batch)
     log_erank = _should_log_erank(self, stage)
     allow_fp16_nonfinite = _is_fp16_mixed_fit(self, stage, cfg)
     has_nonfinite = False
@@ -375,6 +384,19 @@ def create_world_model(cfg):
     from models.module import Embedder, build_projector
     from models.predictors.predictors import ARPredictor, CausalTransformerPredictor
 
+    from omegaconf import OmegaConf
+
+    elastic_raw = cfg.get("elastic", None) if hasattr(cfg, "get") else getattr(cfg, "elastic", None)
+    if elastic_raw is not None:
+        elastic_cfg = (
+            OmegaConf.to_container(elastic_raw, resolve=True)
+            if OmegaConf.is_config(elastic_raw)
+            else dict(elastic_raw)
+        )
+    else:
+        elastic_cfg = {}
+    elastic_enabled = bool(elastic_cfg.get("enabled", False))
+
     jepas = []
     embed_dims = {}
     pixel_embed_dims = {}
@@ -384,6 +406,13 @@ def create_world_model(cfg):
     for level in range(1, int(cfg.num_levels) + 1):
         level_cfg = cfg[f"level{level}"]
         target_length = int(level_cfg.wm.history_size) + int(level_cfg.wm.get("rollout_n", 1))
+        lvl_delta_min = None
+        lvl_delta_max = None
+        if elastic_enabled and level >= 2:
+            per_lvl = (elastic_cfg.get("levels") or {}).get(f"level{level}") or {}
+            lvl_delta_min = int(per_lvl.get("delta_min", elastic_cfg.get("delta_min", 2)))
+            default_dmax = 4 if level == 2 else 3
+            lvl_delta_max = int(per_lvl.get("delta_max", elastic_cfg.get("delta_max", default_dmax)))
         encoder_cfg = dict(level_cfg.encoder)
         encoder_projector_cfg = encoder_cfg.pop("projector")
 
@@ -469,6 +498,8 @@ def create_world_model(cfg):
                     num_frames=level_cfg.wm.history_size,
                     input_dim=embed_dim,
                     output_dim=hidden_dim,
+                    delta_min=lvl_delta_min,
+                    delta_max=lvl_delta_max,
                     **predictor_cfg,
                 ),
                 build_projector(
@@ -488,6 +519,13 @@ def create_world_model(cfg):
                     temporal_stride=int(level_cfg.get("stride", 1)), **action_encoder_kwargs
                 )
             else:
+                if lvl_delta_min is not None and lvl_delta_max is not None:
+                    action_encoder_kwargs["delta_min"] = lvl_delta_min
+                    action_encoder_kwargs["delta_max"] = lvl_delta_max
+                    action_encoder_kwargs["max_chunk"] = max(
+                        int(action_encoder_kwargs.get("max_chunk", lvl_delta_max)),
+                        lvl_delta_max,
+                    )
                 action_encoder = SequenceEncoder(**action_encoder_kwargs)
 
         action_embed_kwargs = dict(level_cfg.get("action_embed", {}))
@@ -511,6 +549,8 @@ def create_world_model(cfg):
             temporal_stride=int(level_cfg.get("stride", 1)),
             temporal_window_size=int(level_cfg.get("window_size", 1)),
             target_length=target_length,
+            delta_min=lvl_delta_min,
+            delta_max=lvl_delta_max,
         )
 
         if float(level_cfg.get("idm_coeff", 0.0)) > 0:
@@ -524,7 +564,7 @@ def create_world_model(cfg):
 
         jepas.append(jepa)
 
-    world_model = HJEPA(jepas=jepas)
+    world_model = HJEPA(jepas=jepas, elastic_cfg=elastic_cfg)
     world_model.embed_dims = embed_dims
     world_model.pixel_embed_dims = pixel_embed_dims
     world_model.proprio_embed_dims = proprio_embed_dims

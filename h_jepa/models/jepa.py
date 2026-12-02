@@ -110,8 +110,11 @@ class ProjectedPredictor(nn.Module):
         self.predictor = predictor
         self.projector = projector or nn.Identity()
 
-    def forward(self, emb, act_emb):
-        preds = self.predictor(emb, act_emb)
+    def forward(self, emb, act_emb, delta_t: torch.Tensor | None = None):
+        if delta_t is not None:
+            preds = self.predictor(emb, act_emb, delta_t=delta_t)
+        else:
+            preds = self.predictor(emb, act_emb)
         preds = self.projector(rearrange(preds, "b t d -> (b t) d"))
         return rearrange(preds, "(b t) ... -> b t ...", b=emb.size(0))
 
@@ -128,6 +131,8 @@ class JEPA(nn.Module):
         temporal_stride: int = 1,
         temporal_window_size: int = 1,
         target_length: int | None = None,
+        delta_min: int | None = None,
+        delta_max: int | None = None,
     ):
         super().__init__()
 
@@ -139,6 +144,11 @@ class JEPA(nn.Module):
         self.temporal_stride = int(temporal_stride)
         self.temporal_window_size = int(temporal_window_size)
         self.target_length = None if target_length is None else int(target_length)
+        self.delta_min = None if delta_min is None else int(delta_min)
+        self.delta_max = None if delta_max is None else int(delta_max)
+        self.elastic_enabled = (
+            self.delta_min is not None and self.delta_max is not None
+        )
         self.configure_action_queue(action_queue_size)
 
     def _state_windows(
@@ -244,11 +254,34 @@ class JEPA(nn.Module):
         return chunked
 
     def configure_action_queue(self, queue_size: int = 0) -> None:
-        """Configure latent action queue used to initialize planner priors."""
+        """Configure latent action queue(s) used to initialize planner priors."""
         queue_size = int(queue_size)
 
         self.action_queue_size = queue_size
         if queue_size == 0:
+            self.latent_action_queue = None
+            return
+
+        if getattr(self, "elastic_enabled", False):
+            # Pre-allocate fixed-shape per-duration ring buffers so DDP broadcast_buffers=True
+            # and strict checkpoint reloads never mismatch shapes.
+            num_deltas = self.delta_max - self.delta_min + 1
+            action_dim = int(getattr(self.action_encoder, "output_dim", 4))
+            self.register_buffer(
+                "latent_action_queues",
+                torch.zeros(num_deltas, queue_size, action_dim, dtype=torch.float32),
+                persistent=True,
+            )
+            self.register_buffer(
+                "latent_action_queue_lens",
+                torch.zeros(num_deltas, dtype=torch.long),
+                persistent=True,
+            )
+            self.register_buffer(
+                "latent_action_queue_ptrs",
+                torch.zeros(num_deltas, dtype=torch.long),
+                persistent=True,
+            )
             self.latent_action_queue = None
             return
 
@@ -273,14 +306,70 @@ class JEPA(nn.Module):
             self._buffers["latent_action_queue"] = saved.new_empty(saved.shape)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
+    @torch.no_grad()
+    def update_elastic_action_queues(
+        self,
+        latent_actions: torch.Tensor,
+        delta_t: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Update fixed-shape per-duration ring buffers in place on valid_mask == True."""
+        if (
+            not self.training
+            or self.action_queue_size <= 0
+            or not getattr(self, "elastic_enabled", False)
+            or "latent_action_queues" not in self._buffers
+        ):
+            return
+
+        T_trans = min(latent_actions.size(1), delta_t.size(1))
+        acts = latent_actions[:, :T_trans].detach()
+        dt = delta_t[:, :T_trans].long()
+        if valid_mask is None:
+            vm = torch.ones_like(dt, dtype=torch.bool)
+        else:
+            vm = valid_mask[:, :T_trans].to(device=dt.device, dtype=torch.bool)
+
+        Q = int(self.action_queue_size)
+        num_deltas = self.delta_max - self.delta_min + 1
+        queues = self.latent_action_queues
+        lens = self.latent_action_queue_lens
+        ptrs = self.latent_action_queue_ptrs
+
+        for d_idx in range(num_deltas):
+            d_val = self.delta_min + d_idx
+            sel = vm & (dt == d_val)
+            if not sel.any():
+                continue
+            samples = acts[sel].to(device=queues.device, dtype=queues.dtype)
+            n = int(samples.size(0))
+            if n >= Q:
+                queues[d_idx].copy_(samples[-Q:])
+                ptrs[d_idx] = 0
+                lens[d_idx] = Q
+            else:
+                ptr = int(ptrs[d_idx].item())
+                first = min(n, Q - ptr)
+                queues[d_idx, ptr : ptr + first].copy_(samples[:first])
+                rem = n - first
+                if rem > 0:
+                    queues[d_idx, :rem].copy_(samples[first:])
+                ptrs[d_idx] = (ptr + n) % Q
+                lens[d_idx] = min(Q, int(lens[d_idx].item()) + n)
+
     def _update_latent_action_queue(
         self,
         latent_actions: torch.Tensor,
         valid_mask: torch.Tensor | None = None,
+        delta_t: torch.Tensor | None = None,
     ) -> None:
         """latent_actions: (B, T, A_emb); optional valid_mask: (B, T) or (B, T-1) bool."""
 
         if not self.training or self.action_queue_size <= 0:
+            return
+
+        if getattr(self, "elastic_enabled", False) and delta_t is not None:
+            self.update_elastic_action_queues(latent_actions, delta_t, valid_mask)
             return
 
         assert latent_actions.ndim == 3, "latent_actions must be (B, T, A_emb)"
@@ -295,6 +384,8 @@ class JEPA(nn.Module):
                 return
 
         queue = self.latent_action_queue
+        if queue is None:
+            return
         queue_size = int(self.action_queue_size)
 
         if queue.numel() == 0:
@@ -307,8 +398,27 @@ class JEPA(nn.Module):
 
         self._buffers["latent_action_queue"] = updated[-queue_size:]
 
-    def get_latent_action_queue(self) -> torch.Tensor | None:
-        """Return latent action queue, or None if disabled/empty."""
+    def get_latent_action_queue(self, delta_t: int | None = None) -> torch.Tensor | None:
+        """Return latent action queue (optionally for a specific delta_t), or None if empty."""
+        if getattr(self, "elastic_enabled", False) and "latent_action_queues" in self._buffers:
+            queues = self.latent_action_queues
+            lens = self.latent_action_queue_lens
+            if delta_t is not None:
+                d_idx = int(delta_t) - self.delta_min
+                if 0 <= d_idx < queues.size(0):
+                    length = int(lens[d_idx].item())
+                    if length > 0:
+                        return queues[d_idx, :length]
+            # Fallback or union across all populated durations.
+            parts = [
+                queues[i, : int(lens[i].item())]
+                for i in range(queues.size(0))
+                if int(lens[i].item()) > 0
+            ]
+            if not parts:
+                return None
+            return torch.cat(parts, dim=0)
+
         queue = getattr(self, "latent_action_queue", None)
         if not torch.is_tensor(queue) or queue.numel() == 0:
             return None
@@ -365,12 +475,86 @@ class JEPA(nn.Module):
 
         return info
 
-    def predict(self, emb, act_emb):
-        """Predict next state embedding
+    @property
+    def predictor_history_size(self) -> int:
+        inner = getattr(self.predictor, "predictor", self.predictor)
+        pos_emb = getattr(inner, "pos_embedding", None)
+        if torch.is_tensor(pos_emb) and pos_emb.ndim >= 2:
+            return int(pos_emb.size(1))
+        return 3
+
+    def predict(self, emb, act_emb, delta_t: torch.Tensor | None = None):
+        """Predict next state embedding.
         emb: (B, T, D)
         act_emb: (B, T, A_emb)
+        delta_t: optional (B, T) integer jump durations
         """
+        if delta_t is not None:
+            return self.predictor(emb, act_emb, delta_t=delta_t)
         return self.predictor(emb, act_emb)
+
+    @torch.no_grad()
+    def predict_one_step_sliding(
+        self,
+        emb: torch.Tensor,
+        act_emb: torch.Tensor,
+        delta_t: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute strictly causal one-step forecasts z_hat[:, 1:] using batched
+        causal sliding windows of width c = predictor_history_size (default 3)
+        under no_grad so ARPredictor.pos_embedding never sees out-of-distribution
+        positions on long clips (T > 4).
+
+        Args:
+            emb: (B, T, D) state embeddings
+            act_emb: (B, T, A_emb) or (B, T-1, A_emb) embedded actions
+            delta_t: optional (B, T-1) or (B, T) integer jump durations
+
+        Returns:
+            z_hat: (B, T - 1, D) where z_hat[:, t] forecasts emb[:, t + 1].
+        """
+        B, T, D = emb.shape
+        n_steps = T - 1
+        if n_steps <= 0:
+            return emb.new_empty(B, 0, D)
+
+        c = self.predictor_history_size
+        act_in = act_emb[:, :n_steps]
+        dt_in = None if delta_t is None else delta_t[:, :n_steps]
+
+        # First min(c, n_steps) steps fit in a single causal forward pass.
+        prefix_len = min(c, n_steps)
+        was_training = self.predictor.training
+        self.predictor.eval()
+        try:
+            first_preds = self.predict(
+                emb[:, :prefix_len],
+                act_in[:, :prefix_len],
+                delta_t=None if dt_in is None else dt_in[:, :prefix_len],
+            )
+            if n_steps <= c:
+                return first_preds
+
+            # Steps t = c .. n_steps - 1: batched sliding windows of exact width c.
+            # Window for step t covers [t - c + 1, ..., t], predicting emb[:, t + 1].
+            # unfold(1, c, 1) on emb[:, 1:n_steps] has windows starting at 1..n_steps-c,
+            # i.e. ending at c..n_steps-1!
+            emb_win = emb[:, 1:n_steps].unfold(1, c, 1).permute(0, 1, 3, 2).contiguous()
+            act_win = act_in[:, 1:n_steps].unfold(1, c, 1).permute(0, 1, 3, 2).contiguous()
+            W = emb_win.size(1)
+            emb_flat = emb_win.reshape(B * W, c, D)
+            act_flat = act_win.reshape(B * W, c, act_in.size(-1))
+            if dt_in is not None:
+                dt_win = dt_in[:, 1:n_steps].unfold(1, c, 1).contiguous()
+                dt_flat = dt_win.reshape(B * W, c)
+            else:
+                dt_flat = None
+
+            tail_preds = self.predict(emb_flat, act_flat, delta_t=dt_flat)[:, -1]
+            tail_preds = tail_preds.reshape(B, W, D)
+            return torch.cat([first_preds, tail_preds], dim=1)
+        finally:
+            self.predictor.train(was_training)
 
     def parallel_unroll(self, emb, act_emb, nsteps):
         """nsteps passes over the band: each pass predicts frames 1..T-1 from the previous pass (the
@@ -386,8 +570,18 @@ class JEPA(nn.Module):
             pred_input = torch.cat([emb[:, :1], predicted[:, 1:T].detach()], dim=1)
         return torch.stack(passes)
 
-    def rollout(self, info, action_sequence, history_size: int = 1):
-        """Rollout the model given an initial info dict and action sequence."""
+    def rollout(
+        self,
+        info,
+        action_sequence,
+        history_size: int = 1,
+        delta_schedule: torch.Tensor | None = None,
+    ):
+        """Rollout the model given an initial info dict and action sequence.
+
+        Optional delta_schedule: (B, S, T) or (S, T) or (T,) integer jump durations
+        matching action_sequence's T dimension for elastic upper predictors.
+        """
 
         assert "pixels" in info, "pixels not in info_dict"
         H = info["pixels"].size(2)
@@ -395,6 +589,22 @@ class JEPA(nn.Module):
         act_0, act_future = torch.split(action_sequence, [H, T - H], dim=2)
         info["action"] = act_0
         n_steps = T - H
+
+        dt_flat = None
+        if delta_schedule is None:
+            delta_schedule = info.get("delta_schedule", None)
+        if delta_schedule is not None:
+            dt = torch.as_tensor(delta_schedule, device=action_sequence.device, dtype=torch.long)
+            if dt.ndim == 1:
+                dt = dt.view(1, 1, -1).expand(B, S, -1)
+            elif dt.ndim == 2:
+                if dt.size(0) == B and dt.size(1) == T:
+                    dt = dt.unsqueeze(1).expand(B, S, T)
+                elif dt.size(0) == S and dt.size(1) == T:
+                    dt = dt.unsqueeze(0).expand(B, S, T)
+                else:
+                    raise ValueError(f"Incompatible 2D delta_schedule shape {tuple(dt.shape)} for (B={B}, S={S}, T={T})")
+            dt_flat = rearrange(dt, "b s t -> (b s) t")
 
         _init = {k: v[:, 0] for k, v in info.items() if torch.is_tensor(v)}
         if "embed_0" not in _init:
@@ -412,7 +622,13 @@ class JEPA(nn.Module):
             act_emb = self.action_embed(act)
             emb_trunc = emb[:, -HS:]  # (BS, HS, D)
             act_trunc = act_emb[:, -HS:]  # (BS, HS, A_emb)
-            pred_emb = self.predict(emb_trunc, act_trunc)[:, -1:]  # (BS, 1, D)
+            cur_len = act.size(1)
+            dt_trunc = (
+                None
+                if dt_flat is None
+                else dt_flat[:, max(0, cur_len - HS) : cur_len]
+            )
+            pred_emb = self.predict(emb_trunc, act_trunc, delta_t=dt_trunc)[:, -1:]  # (BS, 1, D)
             emb = torch.cat([emb, pred_emb], dim=1)  # (BS, T+1, D)
 
             next_act = act_future[:, t : t + 1, :]  # (BS, 1, action_dim)
@@ -422,7 +638,13 @@ class JEPA(nn.Module):
         act_emb = self.action_embed(act)  # (BS, T, A_emb)
         emb_trunc = emb[:, -HS:]  # (BS, HS, D)
         act_trunc = act_emb[:, -HS:]  # (BS, HS, A_emb)
-        pred_emb = self.predict(emb_trunc, act_trunc)[:, -1:]  # (BS, 1, D)
+        cur_len = act.size(1)
+        dt_trunc = (
+            None
+            if dt_flat is None
+            else dt_flat[:, max(0, cur_len - HS) : cur_len]
+        )
+        pred_emb = self.predict(emb_trunc, act_trunc, delta_t=dt_trunc)[:, -1:]  # (BS, 1, D)
         emb = torch.cat([emb, pred_emb], dim=1)
 
         pred_rollout = rearrange(emb, "(b s) ... -> b s ...", b=B, s=S)

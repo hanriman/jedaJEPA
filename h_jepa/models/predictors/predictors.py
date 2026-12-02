@@ -19,9 +19,25 @@ class ARPredictor(nn.Module):
         dim_head=64,
         dropout=0.0,
         emb_dropout=0.0,
+        delta_min: int | None = None,
+        delta_max: int | None = None,
     ):
         super().__init__()
         from ..module import ConditionalBlock, Transformer
+
+        self.num_frames = int(num_frames)
+        self.delta_min = None if delta_min is None else int(delta_min)
+        self.delta_max = None if delta_max is None else int(delta_max)
+        if self.delta_min is not None and self.delta_max is not None:
+            num_deltas = self.delta_max - self.delta_min + 1
+            if num_deltas < 1:
+                raise ValueError(
+                    f"delta_max ({self.delta_max}) must be >= delta_min ({self.delta_min})"
+                )
+            self.delta_embed = nn.Embedding(num_deltas, input_dim)
+            nn.init.trunc_normal_(self.delta_embed.weight, std=0.02)
+        else:
+            self.delta_embed = None
 
         self.pos_embedding = nn.Parameter(torch.randn(1, num_frames, input_dim))
         self.dropout = nn.Dropout(emb_dropout)
@@ -37,12 +53,18 @@ class ARPredictor(nn.Module):
             block_class=ConditionalBlock,
         )
 
-    def forward(self, x, c):
+    def forward(self, x, c, delta_t: torch.Tensor | None = None):
         """
         x: (B, T, d)
         c: (B, T, act_dim)
+        delta_t: optional (B, T) integer durations in [delta_min, delta_max]
         """
         T = x.size(1)
+        if self.delta_embed is not None and delta_t is not None:
+            dt_idx = (delta_t.long() - self.delta_min).clamp(
+                0, self.delta_max - self.delta_min
+            )
+            c = c + self.delta_embed(dt_idx)
         x = x + self.pos_embedding[:, :T]
         x = self.dropout(x)
         x = self.transformer(x, c)
