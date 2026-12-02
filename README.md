@@ -1,5 +1,18 @@
+# JedaJEPA: Elastic-Interval Hierarchical JEPA
+
+> **JedaJEPA** (*jeda* — Indonesian for *interval / pause / gap*) extends [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) with variable-duration ($\Delta t$-conditioned) hierarchical jump predictors, parameter-free slow-space surprise-biased segment sampling, exact-integer elastic planning, and surprise-triggered asynchronous replanning.
+
+- **Documentation Hub:** [`docs/README.md`](docs/README.md)
+- **Technical Specification:** [`docs/jedaJEPA.md`](docs/jedaJEPA.md)
+- **Architecture & Symbol Map:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- **Kaggle `T4 x2` (`Hanifanrn/pusht-5k`) Guide:** [`docs/KAGGLE_PUSHT5K.md`](docs/KAGGLE_PUSHT5K.md) & [`notebooks/kaggle_pusht5k_jedajepa.ipynb`](notebooks/kaggle_pusht5k_jedajepa.ipynb)
+- **Ablations & Latent X-Ray (`scripts/probe_latents.py`):** [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
+- **Local `uv` Setup & Test Suite (`26/26` tests):** [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
+
+---
+
 <h1 align="center">
-    <p><b>H-JEPA: End-to-End Learning of Hierarchical World Models for Visual Planning</b></p>
+    <p><b>Upstream Base: H-JEPA — End-to-End Learning of Hierarchical World Models for Visual Planning</b></p>
 </h1>
 
 <div align="center" style="line-height: 1;">

@@ -1,0 +1,70 @@
+# Running JedaJEPA on Kaggle (`T4 x2`) with `Hanifanrn/pusht-5k`
+
+This guide covers running fast, reproducible Push-T **5k subset** (`Hanifanrn/pusht-5k`) experiments on **Kaggle `T4 x2`**, as well as moving seamlessly to **Google Colab (`L4`/`A100`)** or **Linux/SLURM** clusters with the exact same codebase.
+
+> **Dataset Transparency:** `Hanifanrn/pusht-5k` is an episode-sampled 5,000-episode subset of Push-T (`pusht_expert_train.h5` = 9.1 GiB, `pusht_expert_val.h5` = 15.5 MiB, with `block_ori` included). All Kaggle runs are automatically labeled `pusht5k_*` so subset prototypes are never confused with full-dataset runs.
+
+---
+
+## Quick Start (Kaggle Notebook)
+
+1. Create a new Kaggle Notebook and select **`GPU T4 x2`** under Accelerator, with **Internet ON**.
+2. Open **Add-ons → Secrets** and add your HuggingFace token as `HF_TOKEN` (and optionally `WANDB_API_KEY` if you later enable `USE_WANDB = True`).
+3. Upload or open [`notebooks/kaggle_pusht5k_jedajepa.ipynb`](../notebooks/kaggle_pusht5k_jedajepa.ipynb).
+4. **Step 1 — 3-minute smoke gate:** Keep the default top-cell settings (`SMOKE_TEST = True`, `ARM = "3"`, `LEVELS = 3`) and run all cells. This verifies:
+   - `uv` Python 3.11 environment bootstrap (`--extra train --extra pusht --group dev`, skipping ~1.5 GB of `jax`/`flax`/`mujoco`).
+   - Full `pytest` suite (including 2-rank `gloo` DDP tests) **before** downloading the 9.1 GiB training file.
+   - SHA-256 verified download of `Hanifanrn/pusht-5k` to `/tmp/hjepa_data` (`HJEPA_HOME`) + Push-T 50-task eval trajectories.
+   - 100-step 2-GPU DDP training (`64/GPU` = `128` global batch, `16-mixed`, auto ViT gradient checkpointing).
+   - 2-GPU sharded planning evaluation (2 tasks) + offline Latent X-Ray (`scripts/probe_latents.py`).
+5. **Step 2 — Full `pusht-5k` prototype runs:** Switch `SMOKE_TEST = False` and run:
+   - **Arm `"3"` (`JedaJEPA Full`, $L=3$, `MAX_EPOCHS=5`)**
+   - **Arm `"1b"` (`Fixed Stride + VarLoader Control`, $L=3$, `MAX_EPOCHS=5`)**
+   - Optionally compare **Arm `"1a"` (Baseline H-JEPA)** and **Arm `"2"` (Uniform JedaJEPA)**, or bump `MAX_EPOCHS = 9` for full upstream Push-T epochs.
+
+---
+
+## CLI Usage (`scripts/run_kaggle_pusht5k.py`)
+
+The notebook delegates all orchestration to [`scripts/run_kaggle_pusht5k.py`](../scripts/run_kaggle_pusht5k.py), which you can also invoke directly from any shell:
+
+```bash
+# 3-minute smoke test (L=3, Arm 3)
+.venv/bin/python scripts/run_kaggle_pusht5k.py \
+  --arm 3 --levels 3 --seed 42 --smoke-test \
+  --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts \
+  --pcie-container
+
+# 5-epoch prototype run on T4 x2 (L=3, Arm 3)
+.venv/bin/python scripts/run_kaggle_pusht5k.py \
+  --arm 3 --levels 3 --seed 42 --max-epochs 5 --num-eval 50 \
+  --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts \
+  --pcie-container
+
+# Eval-only / kappa sweep on an existing checkpoint (no retraining)
+.venv/bin/python scripts/run_kaggle_pusht5k.py \
+  --arm 3 --levels 3 --seed 42 --skip-training --skip-tests \
+  --resume-ckpt /kaggle/input/my-run/pusht5k_arm3_l3_ep5_object.ckpt \
+  --kappa 1.5 --num-eval 50 \
+  --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts
+```
+
+### Optional Checkpoint Backup & Logging
+
+- **Local by default:** Checkpoints and logs save to `/kaggle/working/ckpts/pusht5k/<model>/seed<seed>/` (symlinked from `$HJEPA_HOME/ckpts`), plus a clean `.zip` archive excluding `*_epoch_*_object.ckpt`, `*/checkpoints/last.ckpt`, and `*/lightning_resume/*`.
+- **HuggingFace Hub backup:** Set `PUSH_CKPT_TO_HF = True` (or `--push-hf-repo Hanifanrn/jedajepa-pusht5k-ckpts`) to upload final checkpoints, normalizers, `surprise_stats.json`, eval metrics, and `latent_xray.json`.
+- **Weights & Biases:** Disabled (`WANDB_MODE=disabled`) by default; set `USE_WANDB = True` (or `--use-wandb`) with `WANDB_API_KEY` in Kaggle Secrets to enable.
+
+---
+
+## Multi-Runtime Portability & Safety Guards
+
+| Setting | Kaggle `T4 x2` (`--pcie-container`) | Colab `L4` / `A100` (1 GPU) | Linux / SLURM Cluster |
+| :--- | :--- | :--- | :--- |
+| Global Batch Size | `128` (`64 / GPU`) | `128` (`128 / GPU`) | `128` (`128 / N GPUs`) |
+| Precision (`trainer.precision=auto`) | `16-mixed` (auto) | `bf16-mixed` (auto) | `bf16-mixed` (auto) |
+| ViT Grad Checkpointing (`auto`) | Enabled (`T4 < 24 GB`) | `L4`: on at $L=3$; `A100`: off | Off on `40/80 GB` GPUs |
+| NCCL PCIe Guards (`P2P/SHM/IB=0`) | Enabled (`--pcie-container`) | Not applied (`devices=1`) | Not applied (NVLink intact) |
+| `expandable_segments:True` | Stripped automatically under DDP | N/A | Stripped automatically under DDP |
+| Eval Sharding | 2 parallel shards (`CUDA_VISIBLE_DEVICES=0,1`) | Single GPU | Configurable `+eval.num_shards` |
+| Pipe-Safe Logging | Redirected to `train.log` / `eval_shard*.log` | Supported | Native stdout or log file |
