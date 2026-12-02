@@ -16,6 +16,8 @@ All arms share H-JEPA's exact optimizer (`AdamW`, `wd=1e-3`, 1% linear warmup + 
 | **`5`** | $\mathcal{D}_2=\{2,3,4\},\; \mathcal{D}_3=\{2,3\}$ | Variable + mask | `0.7` (raw $z^{(1)}$) | Raw surprise ($\kappa = 2.0$) | Necessity of slow-space $E^{(\ell)}$ projection |
 | **`6`** | $\mathcal{D}_2=\{1,2,3,4\},\; \mathcal{D}_3=\{2,3\}$ | Variable + mask | `0.7` ($\Delta t$-weighted) | Surprise-triggered ($\kappa = 2.0$) | Fine contact precision at $\Delta_{\min}=1$ |
 
+> **Receding-Horizon Control Note:** Upstream baseline configs (`pusht_l2.yaml`, `pusht_l3.yaml`) use `receding_horizon: 2` (10 env steps per solve), whereas JedaJEPA configs (`pusht_jedajepa_l2.yaml`, `pusht_jedajepa_l3.yaml`) execute 1 Level-1 block at a time (`receding_horizon: 1`) for block-by-block surprise checking. For unconfounded Pareto comparisons, evaluate Arms `1a`/`1b` at both their published default (`receding_horizon=2`) and the frequency-matched control (`--receding-horizon 1` in `scripts/run_kaggle_pusht5k.py` or `hierarchical_plan_config.receding_horizon=1`).
+
 ### Direct Hydra CLI Examples (from `h_jepa/`)
 
 ```bash
@@ -45,6 +47,7 @@ Run zero-weight-update diagnostics on any frozen checkpoint over a held-out vali
 uv run python scripts/probe_latents.py \
   --ckpt /path/to/pusht5k_arm3_l3_ep5_object.ckpt \
   --h5 $HJEPA_HOME/pusht_expert_val.h5 \
+  --planning-compute /path/to/eval_pusht_jedajepa_l3/planning_compute.json \
   --output /path/to/latent_xray.json
 ```
 
@@ -53,7 +56,7 @@ Reported sections in `latent_xray.json`:
 2. **`ridge_probes`**: Episode-disjoint closed-form `RidgeCV` $R^2$ and variance-normalized `NMSE` on both `pre_proj` and `post_proj` representations (`agent_xy`, `block_xy`, `block_ori`, `agent_vel` on Push-T).
 3. **`rollouts`**: Multi-step Level-1 open-loop rollout MSE/NMSE ($h = 1 \dots 20$) + Level-2 per-$\Delta t$ jump accuracy (`delta_2`, `delta_3`, `delta_4`).
 4. **`monotonicity`**: Pearson $r$ and Spearman $\rho$ between latent distance and spatial state distance across $\Delta t \in \{5, 15, 30, 50, 75\}$ env steps.
-5. **`gd_landscape`**: True-action `cost_gt` vs AdamW `gd_final`, initial $\|\partial\mathcal{C}/\partial a\|$, first-step direction cosine similarity, and `hit_max_iters_frac` + `total_estimated_tflops` from sibling `planning_compute.json`.
+5. **`gd_landscape`**: True-action `cost_gt` vs AdamW `gd_final` (matched to `JEPA.rollout` `history_size=1`), initial $\|\partial\mathcal{C}/\partial a\|$, first-step direction cosine similarity, and `hit_max_iters_frac` + `total_estimated_tflops` from `--planning-compute` (or sibling `planning_compute.json`).
 6. **`contact_surprise_alignment`**: Slow-space $u_t^{(2)}$ enrichment ratio (`contact_mean_u2 / free_space_mean_u2`), spike precision, and IoU on ground-truth Push-T block-motion onset.
 
 ---

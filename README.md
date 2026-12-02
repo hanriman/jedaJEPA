@@ -7,7 +7,7 @@
 - **Architecture & Symbol Map:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - **Kaggle `T4 x2` (`Hanifanrn/pusht-5k`) Guide:** [`docs/KAGGLE_PUSHT5K.md`](docs/KAGGLE_PUSHT5K.md) & [`notebooks/kaggle_pusht5k_jedajepa.ipynb`](notebooks/kaggle_pusht5k_jedajepa.ipynb)
 - **Ablations & Latent X-Ray (`scripts/probe_latents.py`):** [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
-- **Local `uv` Setup & Test Suite (`26/26` tests):** [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
+- **Local `uv` Setup & Test Suite (`32/32` tests):** [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
 
 ---
 

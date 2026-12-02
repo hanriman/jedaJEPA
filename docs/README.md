@@ -10,7 +10,7 @@
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Grounded implementation reference: exact module/symbol map, tensor shapes, masked DDP `SIGReg`, slow-space surprise, and elastic planner flow. |
 | [KAGGLE_PUSHT5K.md](KAGGLE_PUSHT5K.md) | End-to-end guide to running `Hanifanrn/pusht-5k` experiments on Kaggle `T4 x2` (and Colab `L4`/`A100` / Linux clusters). |
 | [EXPERIMENTS.md](EXPERIMENTS.md) | Unconfounded ablation matrix (Arms `1a–6`), exact Hydra CLI commands, offline Latent X-Ray (`scripts/probe_latents.py`), and result tracking tables. |
-| [DEVELOPMENT.md](DEVELOPMENT.md) | Local `uv` workflow, automated test suite (26 tests including 2-rank `gloo` DDP), linting, and upstream git hygiene. |
+| [DEVELOPMENT.md](DEVELOPMENT.md) | Local `uv` workflow, automated test suite (32 tests including 2-rank `gloo` DDP), linting, and upstream git hygiene. |
 | [RESULTS.md](RESULTS.md) | Upstream published H-JEPA baseline numbers for reference. |
 | [SLURM.md](SLURM.md) | Upstream SLURM cluster launch notes. |
 

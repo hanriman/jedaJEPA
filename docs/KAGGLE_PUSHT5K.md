@@ -41,13 +41,22 @@ The notebook delegates all orchestration to [`scripts/run_kaggle_pusht5k.py`](..
   --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts \
   --pcie-container
 
-# Eval-only / kappa sweep on an existing checkpoint (no retraining)
+# Eval-only / kappa sweep on an existing checkpoint (writes to distinct eval_*_k_1.5/ dir)
 .venv/bin/python scripts/run_kaggle_pusht5k.py \
   --arm 3 --levels 3 --seed 42 --skip-training --skip-tests \
   --resume-ckpt /kaggle/input/my-run/pusht5k_arm3_l3_ep5_object.ckpt \
   --kappa 1.5 --num-eval 50 \
   --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts
+
+# Matched closed-loop frequency control: evaluate Arm 1b at receding_horizon=1 (writes eval_pusht_l3_rh1/)
+.venv/bin/python scripts/run_kaggle_pusht5k.py \
+  --arm 1b --levels 3 --seed 42 --skip-training --skip-tests \
+  --resume-ckpt /kaggle/input/my-run/pusht5k_arm1b_l3_ep5_object.ckpt \
+  --receding-horizon 1 --num-eval 50 \
+  --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts
 ```
+
+> **Sweep Directory Isolation:** Passing `--kappa`, `--receding-horizon`, or `--eval-tag` automatically suffixes the evaluation output directory (e.g., `eval_pusht_jedajepa_l3_k_neginf`, `eval_pusht_jedajepa_l3_k_1.5`, `eval_pusht_l3_rh1`), so resumable chunked evaluation never skips tasks using cached chunks from a different setting.
 
 ### Optional Checkpoint Backup & Logging
 
