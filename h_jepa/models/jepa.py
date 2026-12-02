@@ -273,15 +273,26 @@ class JEPA(nn.Module):
             self._buffers["latent_action_queue"] = saved.new_empty(saved.shape)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def _update_latent_action_queue(self, latent_actions: torch.Tensor) -> None:
-        """latent_actions: (B, T, A_emb)"""
+    def _update_latent_action_queue(
+        self,
+        latent_actions: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+    ) -> None:
+        """latent_actions: (B, T, A_emb); optional valid_mask: (B, T) or (B, T-1) bool."""
 
         if not self.training or self.action_queue_size <= 0:
             return
 
         assert latent_actions.ndim == 3, "latent_actions must be (B, T, A_emb)"
 
-        samples = latent_actions[:, 0].detach()
+        if valid_mask is None:
+            samples = latent_actions[:, 0].detach()
+        else:
+            vm = valid_mask.to(device=latent_actions.device, dtype=torch.bool)
+            T_m = min(vm.size(1), latent_actions.size(1))
+            samples = latent_actions[:, :T_m][vm[:, :T_m]].detach()
+            if samples.numel() == 0:
+                return
 
         queue = self.latent_action_queue
         queue_size = int(self.action_queue_size)
@@ -347,7 +358,9 @@ class JEPA(nn.Module):
                 latent_actions = self.action_encoder(info["action"])
             else:
                 latent_actions = self.action_encoder(info["action"], action_mask)
-            self._update_latent_action_queue(latent_actions)
+            self._update_latent_action_queue(
+                latent_actions, valid_mask=info.get("action_valid_mask")
+            )
             info["action_0"] = self.action_embed(latent_actions)
 
         return info

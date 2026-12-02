@@ -236,6 +236,74 @@ class HJEPA(nn.Module):
 				)
 			info[output_key] = value
 
+	def _valid_bounded_crop_level_outputs(
+		self,
+		output: dict,
+		level: int,
+		target_len: int,
+		valid_state: torch.Tensor,
+		extra_keys: set[str] | None = None,
+	) -> None:
+		"""Per-sample valid-bounded random crop of length target_len for variable-length clips."""
+		target_len = int(target_len)
+		if target_len <= 0:
+			return
+
+		level_keys = {
+			f"embed_{level}",
+			f"pixel_embed_{level}",
+			f"proprio_embed_{level}",
+			f"action_{level}",
+			f"delta_{level}",
+			f"valid_state_{level}",
+		}
+		if extra_keys:
+			level_keys.update(extra_keys)
+
+		ref = output.get(f"embed_{level}")
+		if ref is None or ref.size(1) <= target_len:
+			return
+
+		B, seq_len = ref.size(0), ref.size(1)
+		device = ref.device
+		valid_counts = valid_state.sum(dim=1).cpu().tolist()
+		starts = []
+		for v in valid_counts:
+			v_int = int(v)
+			if v_int > target_len:
+				starts.append(int(torch.randint(0, v_int - target_len + 1, ()).item()))
+			else:
+				starts.append(0)
+		start_t = torch.tensor(starts, device=device, dtype=torch.long)  # (B,)
+		offsets = torch.arange(target_len, device=device, dtype=torch.long)  # (target_len,)
+		idx = start_t[:, None] + offsets[None, :]  # (B, target_len)
+		suffix = f"_level{level}"
+
+		for output_key, value in list(output.items()):
+			if not torch.is_tensor(value) or value.ndim < 2:
+				continue
+			if value.size(0) != B or value.size(1) != seq_len:
+				continue
+			if output_key in level_keys or output_key.endswith(suffix):
+				view_shape = (B, target_len) + (1,) * (value.ndim - 2)
+				expand_shape = (B, target_len) + tuple(value.shape[2:])
+				gather_idx = idx.view(*view_shape).expand(*expand_shape)
+				output[output_key] = torch.gather(value, 1, gather_idx)
+
+		# Also crop transition-length (seq_len - 1) tensors if present.
+		trans_len = seq_len - 1
+		trans_target = target_len - 1
+		trans_idx = start_t[:, None] + torch.arange(trans_target, device=device, dtype=torch.long)[None, :]
+		for tkey in (f"valid_trans_{level}", f"trans_weight_{level}", f"delta_trans_{level}"):
+			val = output.get(tkey)
+			if torch.is_tensor(val) and val.size(0) == B and val.size(1) == trans_len:
+				output[tkey] = torch.gather(val, 1, trans_idx)
+
+		# Keep valid_trans strictly consistent with cropped valid_state.
+		cropped_vs = output.get(f"valid_state_{level}")
+		if torch.is_tensor(cropped_vs):
+			output[f"valid_trans_{level}"] = cropped_vs[:, :-1] & cropped_vs[:, 1:]
+
 	def encode_hierarchical(self, info: dict, sparse_level1_encode: bool = True) -> dict:
 		"""Encode the level-1 sequence ("pixels_level1", "action_level1") through
 		all levels and randomly crop each level's outputs to its target length."""
@@ -244,12 +312,28 @@ class HJEPA(nn.Module):
 		level1_working_keys = set(level_info)
 
 		seq_len = level_info["pixels"].size(1)
-		if sparse_level1_encode:
-			crop_starts, frame_indices = self._draw_crops_and_level1_frames(
-				seq_len, self.num_levels, level_info["pixels"].device
-			)
-		else:
+		B = level_info["pixels"].size(0)
+		device = level_info["pixels"].device
+		valid_len = info.get("valid_len", None)
+		has_var_len = valid_len is not None
+
+		if has_var_len:
+			valid_len_t = torch.as_tensor(valid_len, device=device, dtype=torch.long).view(B)
+			valid_states = {
+				1: torch.arange(seq_len, device=device)[None, :] < valid_len_t[:, None]
+			}
+			valid_trans = {1: valid_states[1][:, :-1] & valid_states[1][:, 1:]}
+			# Variable-length clips need dense valid frames for per-sample bounded crops.
 			crop_starts, frame_indices = {}, range(seq_len)
+		else:
+			valid_states = {}
+			valid_trans = {}
+			if sparse_level1_encode:
+				crop_starts, frame_indices = self._draw_crops_and_level1_frames(
+					seq_len, self.num_levels, device
+				)
+			else:
+				crop_starts, frame_indices = {}, range(seq_len)
 		self._encode_level1(level_info, "pixels", frame_indices)
 
 		for level in range(2, self.num_levels + 1):
@@ -257,6 +341,21 @@ class HJEPA(nn.Module):
 			level_info["action"] = level_info[f"action_{level - 1}"]
 			if self._level_uses_proprio(level):
 				level_info[jepa.encoder.proprio_key] = level_info[f"proprio_embed_{level - 1}"]
+
+			if has_var_len:
+				stride, window = self._level_geometry(level)
+				prev_vs = valid_states[level - 1]
+				prev_len = prev_vs.size(1)
+				starts = torch.arange(0, prev_len - window + 1, stride, device=device)
+				# State slot k is valid iff all frames in its window [start, start+window-1] are valid.
+				prev_vlen = prev_vs.sum(dim=1)
+				vs_l = (starts[None, :] + window - 1) < prev_vlen[:, None]
+				vt_l = vs_l[:, :-1] & vs_l[:, 1:]
+				valid_states[level] = vs_l
+				valid_trans[level] = vt_l
+				level_info["action_valid_mask"] = vt_l
+			else:
+				level_info.pop("action_valid_mask", None)
 
 			level_out = jepa.encode(
 				level_info,
@@ -274,21 +373,35 @@ class HJEPA(nn.Module):
 			{
 				output_key: value
 				for output_key, value in level_info.items()
-				if output_key not in level1_working_keys and output_key != "proprio_input"
+				if output_key not in level1_working_keys
+				and output_key not in ("proprio_input", "action_valid_mask")
 			}
 		)
+		if has_var_len:
+			for level in range(1, self.num_levels + 1):
+				output[f"valid_state_{level}"] = valid_states[level]
+				output[f"valid_trans_{level}"] = valid_trans[level]
 
 		for level in range(1, self.num_levels + 1):
 			target_len = getattr(self.jepas[level - 1], "target_length", None)
 			if target_len is None:
 				continue
 			extra_keys = level1_working_keys if level == 1 else None
-			self._random_crop_level_outputs(
-				output,
-				level=level,
-				target_len=target_len,
-				extra_keys=extra_keys,
-				start=crop_starts.get(level),
-			)
+			if has_var_len:
+				self._valid_bounded_crop_level_outputs(
+					output,
+					level=level,
+					target_len=target_len,
+					valid_state=output[f"valid_state_{level}"],
+					extra_keys=extra_keys,
+				)
+			else:
+				self._random_crop_level_outputs(
+					output,
+					level=level,
+					target_len=target_len,
+					extra_keys=extra_keys,
+					start=crop_starts.get(level),
+				)
 
 		return output

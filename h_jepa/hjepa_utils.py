@@ -2,7 +2,7 @@ import torch
 from loguru import logger as logging
 from torch.nn import functional as F
 
-from loss import rankme_effective_rank
+from loss import masked_mse_loss, rankme_effective_rank
 
 
 def _should_log_erank(module, stage: str) -> bool:
@@ -143,37 +143,107 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         jepa = self.model.get_level(level)
         emb = output[f"embed_{level}"]
         act_emb = output[f"action_{level}"]
+        valid_state = output.get(f"valid_state_{level}", None)
+        valid_trans = output.get(f"valid_trans_{level}", None)
+        trans_weight = output.get(f"trans_weight_{level}", None)
+        delta_trans = output.get(f"delta_trans_{level}", None)
 
         nsteps = level_cfg.wm.get("nsteps", None)
         if nsteps is not None:
             pred_passes = jepa.parallel_unroll(emb, act_emb, int(nsteps))
             pred_emb = pred_passes.mean(dim=0)[:, 1:]
             tgt_emb = emb[:, 1:]
+            tf_mask = valid_trans
+            tf_weights = trans_weight
         elif rollout_n == 1:
-            teacher_pred = jepa.predict(emb[:, :history_size], act_emb[:, :history_size])
+            dt_in = None if delta_trans is None else delta_trans[:, :history_size]
+            teacher_pred = (
+                jepa.predict(emb[:, :history_size], act_emb[:, :history_size], delta_t=dt_in)
+                if dt_in is not None
+                else jepa.predict(emb[:, :history_size], act_emb[:, :history_size])
+            )
             pred_emb = teacher_pred
             tgt_emb = emb[:, 1 : history_size + 1]
+            tf_mask = None if valid_trans is None else valid_trans[:, :history_size]
+            tf_weights = None if trans_weight is None else trans_weight[:, :history_size]
         else:
-            teacher_pred = jepa.predict(emb[:, :history_size], act_emb[:, :history_size])
+            dt_in = None if delta_trans is None else delta_trans[:, :history_size]
+            teacher_pred = (
+                jepa.predict(emb[:, :history_size], act_emb[:, :history_size], delta_t=dt_in)
+                if dt_in is not None
+                else jepa.predict(emb[:, :history_size], act_emb[:, :history_size])
+            )
             rollout = emb[:, :history_size]
             for step in range(rollout_n):
-                pred_step = jepa.predict(
-                    rollout[:, -history_size:], act_emb[:, step : step + history_size]
-                )[:, -1:]
+                dt_step = None if delta_trans is None else delta_trans[:, step : step + history_size]
+                pred_step = (
+                    jepa.predict(
+                        rollout[:, -history_size:],
+                        act_emb[:, step : step + history_size],
+                        delta_t=dt_step,
+                    )[:, -1:]
+                    if dt_step is not None
+                    else jepa.predict(
+                        rollout[:, -history_size:], act_emb[:, step : step + history_size]
+                    )[:, -1:]
+                )
                 rollout = torch.cat([rollout, pred_step], dim=1)
             pred_emb = rollout[:, history_size:]
             tgt_emb = emb[:, history_size : history_size + rollout_n]
+            tf_mask = None if valid_trans is None else valid_trans[:, :history_size]
+            tf_weights = None if trans_weight is None else trans_weight[:, :history_size]
+
+        rollout_mask = (
+            None
+            if valid_trans is None
+            else (
+                tf_mask
+                if rollout_n == 1
+                else valid_trans[:, history_size - 1 : history_size - 1 + rollout_n]
+            )
+        )
+        rollout_weights = (
+            None
+            if trans_weight is None
+            else (
+                tf_weights
+                if rollout_n == 1
+                else trans_weight[:, history_size - 1 : history_size - 1 + rollout_n]
+            )
+        )
 
         with torch.no_grad():
-            output[f"mse_loss{level_suffix}"] = F.mse_loss(pred_emb, tgt_emb)
-            output[f"l1_loss{level_suffix}"] = F.smooth_l1_loss(pred_emb, tgt_emb)
-            output[f"dim_mean_loss{level_suffix}"] = tgt_emb.mean()
-            output[f"dim_std_loss{level_suffix}"] = tgt_emb.std()
-            output[f"dim_min_loss{level_suffix}"] = tgt_emb.min()
-            output[f"dim_max_loss{level_suffix}"] = tgt_emb.max()
+            if rollout_mask is None:
+                output[f"mse_loss{level_suffix}"] = F.mse_loss(pred_emb, tgt_emb)
+                output[f"l1_loss{level_suffix}"] = F.smooth_l1_loss(pred_emb, tgt_emb)
+                stat_tgt = tgt_emb
+            else:
+                output[f"mse_loss{level_suffix}"] = masked_mse_loss(pred_emb, tgt_emb, rollout_mask)
+                if rollout_mask.any():
+                    output[f"l1_loss{level_suffix}"] = F.smooth_l1_loss(
+                        pred_emb[rollout_mask], tgt_emb[rollout_mask]
+                    )
+                    stat_tgt = tgt_emb[rollout_mask]
+                else:
+                    output[f"l1_loss{level_suffix}"] = tgt_emb.new_tensor(0.0)
+                    stat_tgt = None
+
+            if stat_tgt is not None and stat_tgt.numel() > 0:
+                output[f"dim_mean_loss{level_suffix}"] = stat_tgt.mean()
+                output[f"dim_std_loss{level_suffix}"] = (
+                    stat_tgt.std() if stat_tgt.numel() > 1 else tgt_emb.new_tensor(0.0)
+                )
+                output[f"dim_min_loss{level_suffix}"] = stat_tgt.min()
+                output[f"dim_max_loss{level_suffix}"] = stat_tgt.max()
+            else:
+                zero = tgt_emb.new_tensor(0.0)
+                output[f"dim_mean_loss{level_suffix}"] = zero
+                output[f"dim_std_loss{level_suffix}"] = zero
+                output[f"dim_min_loss{level_suffix}"] = zero
+                output[f"dim_max_loss{level_suffix}"] = zero
             if log_erank:
                 output[f"erank_min{level_suffix}"] = _compute_level_erank_min(
-                    emb, output.get(f"valid_state_{level}")
+                    emb, valid_state
                 )
 
         level_loss = None
@@ -187,13 +257,25 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             if _loss_term_enabled(component_cfg, "pred") and nsteps is not None:
                 # Position 0 is the re-injected ground truth: score frames 1..T only, as teacher forcing.
                 pred_component = _pred_component(pred_passes, output, level, component)[:, :, 1:]
-                pred_loss = F.mse_loss(pred_component, tgt_component[:, 1:].unsqueeze(0).expand_as(pred_component))
+                tgt_expanded = tgt_component[:, 1:].unsqueeze(0).expand_as(pred_component)
+                if tf_mask is None and tf_weights is None:
+                    pred_loss = F.mse_loss(pred_component, tgt_expanded)
+                else:
+                    n_p = pred_component.size(0)
+                    pred_loss = masked_mse_loss(
+                        pred_component.flatten(0, 1),
+                        tgt_expanded.flatten(0, 1),
+                        None if tf_mask is None else tf_mask.unsqueeze(0).expand(n_p, -1, -1).flatten(0, 1),
+                        None if tf_weights is None else tf_weights.unsqueeze(0).expand(n_p, -1, -1).flatten(0, 1),
+                    )
                 output[_component_loss_key("pred", component, level_suffix)] = pred_loss
                 component_loss = _loss_term_weight(component_cfg, "pred") * pred_loss
             elif _loss_term_enabled(component_cfg, "pred"):
-                teacher_forcing_loss = F.mse_loss(
+                teacher_forcing_loss = masked_mse_loss(
                     _pred_component(teacher_pred, output, level, component),
                     tgt_component[:, 1 : history_size + 1],
+                    valid_mask=tf_mask,
+                    weights=tf_weights,
                 )
                 output[_component_loss_key("teacher_forcing", component, level_suffix)] = (
                     teacher_forcing_loss
@@ -201,9 +283,11 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                 if rollout_n == 1:
                     pred_loss = teacher_forcing_loss
                 else:
-                    rollout_loss = F.mse_loss(
+                    rollout_loss = masked_mse_loss(
                         _pred_component(pred_emb, output, level, component),
                         tgt_component[:, history_size : history_size + rollout_n],
+                        valid_mask=rollout_mask,
+                        weights=rollout_weights,
                     )
                     output[_component_loss_key("rollout", component, level_suffix)] = rollout_loss
                     if history_size > 1:
@@ -215,7 +299,11 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
 
             if _loss_term_enabled(component_cfg, "sigreg"):
                 sigreg = getattr(self, _sigreg_module_name(component, level))
-                sigreg_loss = sigreg(component_emb.flatten(2).transpose(0, 1))
+                sigreg_mask = None if valid_state is None else valid_state.transpose(0, 1)
+                sigreg_loss = sigreg(
+                    component_emb.flatten(2).transpose(0, 1),
+                    valid_mask=sigreg_mask,
+                )
                 output[_component_loss_key("sigreg", component, level_suffix)] = sigreg_loss
                 weighted_sigreg_loss = _loss_term_weight(component_cfg, "sigreg") * sigreg_loss
                 component_loss = (

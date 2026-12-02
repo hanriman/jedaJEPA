@@ -35,12 +35,20 @@ class HDF5Dataset:
         keys_to_merge: dict[str, list[str] | str] | None = None,
         cache_dir: str | Path | None = None,
         level1: dict | None = None,
+        variable_length: bool = False,
+        min_valid_frames: int = 4,
+        max_level1_frames: int | None = None,
         **level_kwargs,
     ) -> None:
         self.h5_path = Path(cache_dir or get_cache_dir(), f'{name}.h5')
         self.h5_file: h5py.File | None = None
         self._h5_pid: int | None = None
         self._cache: dict[str, np.ndarray] = {}
+        self.variable_length = bool(variable_length)
+        self.min_valid_frames = max(1, int(min_valid_frames))
+        self.max_level1_frames_override = (
+            None if max_level1_frames is None else int(max_level1_frames)
+        )
 
         with h5py.File(self.h5_path, 'r') as f:
             self.lengths, self.offsets = f['ep_len'][:], f['ep_offset'][:]
@@ -54,12 +62,25 @@ class HDF5Dataset:
 
         self._setup_levels(level1, **level_kwargs)
 
-        self.clip_indices = [
-            (ep, start)
-            for ep, length in enumerate(self.lengths)
-            if length >= self.last_level['span']
-            for start in range(length - self.last_level['span'] + 1)
-        ]
+        if self.variable_length:
+            fs = int(self.level1['frameskip'])
+            # Minimum env steps needed to extract `min_valid_frames` Level-1 frames at stride `fs`.
+            # Example: min_valid_frames=4, frameskip=5 -> offsets 0, 5, 10, 15 -> 16 env steps.
+            self.min_episode_span = (self.min_valid_frames - 1) * fs + 1
+            self.clip_indices = [
+                (ep, start)
+                for ep, length in enumerate(self.lengths)
+                if int(length) >= self.min_episode_span
+                for start in range(int(length) - self.min_episode_span + 1)
+            ]
+        else:
+            self.min_episode_span = int(self.last_level['span'])
+            self.clip_indices = [
+                (ep, start)
+                for ep, length in enumerate(self.lengths)
+                if length >= self.last_level['span']
+                for start in range(length - self.last_level['span'] + 1)
+            ]
 
         self.transform = None
 
@@ -162,6 +183,11 @@ class HDF5Dataset:
             _required_level1_frames(level_idx)
             for level_idx in range(1, self.levels + 1)
         )
+        if self.max_level1_frames_override is not None:
+            required_level1_frames = max(
+                required_level1_frames, int(self.max_level1_frames_override)
+            )
+        self.max_level1_frames = int(required_level1_frames)
         self.last_level['span'] = (
             required_level1_frames * self.level1['frameskip']
         )
@@ -205,6 +231,9 @@ class HDF5Dataset:
     def _load_slice_with_levels(self, ep_dix: int, start: int) -> dict:
         # Return the full level-1 sequence covering the largest span; the model
         # derives the higher levels from it.
+        if self.variable_length:
+            return self._load_variable_slice_with_levels(ep_dix, start)
+
         level1_steps = self._load_slice(
             ep_idx=ep_dix,
             start=start,
@@ -229,6 +258,59 @@ class HDF5Dataset:
             )
 
         return {f'{col}_level1': steps for col, steps in level1_steps.items()}
+
+    def _load_variable_slice_with_levels(self, ep_idx: int, start: int) -> dict:
+        """Load up to max_level1_frames without dropping short episodes; zero-pad trailing slots."""
+        fs = int(self.level1['frameskip'])
+        max_frames = int(self.max_level1_frames)
+        max_span = max_frames * fs
+        ep_len = int(self.lengths[ep_idx])
+        avail_steps = max(0, min(ep_len - int(start), max_span))
+        valid_frames = min(max_frames, (avail_steps - 1) // fs + 1) if avail_steps > 0 else 0
+
+        level1_steps = self._load_slice(
+            ep_idx=ep_idx,
+            start=start,
+            end=start + avail_steps,
+            frameskip=fs,
+            apply_transform=False,
+        )
+
+        # Pad action steps to valid_frames * fs only for transform alignment, remembering valid mask.
+        action_raw = level1_steps['action']
+        action_dim = action_raw.shape[-1]
+        valid_action_steps = int(action_raw.shape[0])
+        target_valid_action_steps = valid_frames * fs
+        if valid_action_steps < target_valid_action_steps:
+            pad_steps = target_valid_action_steps - valid_action_steps
+            action_pad = action_raw.new_zeros(pad_steps, action_dim)
+            action_raw = torch.cat([action_raw, action_pad], dim=0)
+        else:
+            action_raw = action_raw[:target_valid_action_steps]
+
+        level1_steps['action'] = action_raw.reshape(valid_frames, fs, action_dim)
+
+        if self.transform:
+            level1_steps = self.transform(level1_steps)
+
+        if 'action' in level1_steps:
+            # Zero out any padded sub-steps beyond true episode end after normalization.
+            act_flat = level1_steps['action'].reshape(target_valid_action_steps, action_dim)
+            if valid_action_steps < target_valid_action_steps:
+                act_flat[valid_action_steps:] = 0.0
+            level1_steps['action'] = act_flat.reshape(valid_frames, -1)
+
+        # Zero-pad all tensor streams from valid_frames -> max_frames.
+        output = {}
+        pad_frames = max_frames - valid_frames
+        for col, tensor in level1_steps.items():
+            if torch.is_tensor(tensor) and tensor.ndim >= 1 and pad_frames > 0:
+                pad = tensor.new_zeros((pad_frames, *tensor.shape[1:]))
+                tensor = torch.cat([tensor, pad], dim=0)
+            output[f'{col}_level1'] = tensor
+
+        output['valid_len'] = torch.tensor(valid_frames, dtype=torch.long)
+        return output
 
     def _load_slice(
         self,

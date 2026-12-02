@@ -65,7 +65,8 @@ def _select_episodes_for_transition_budget(
     target_transitions: int,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    valid_episodes = np.flatnonzero(dataset.lengths >= dataset.last_level["span"])
+    min_span = int(getattr(dataset, "min_episode_span", dataset.last_level["span"]))
+    valid_episodes = np.flatnonzero(dataset.lengths >= min_span)
     if valid_episodes.size == 0:
         raise ValueError(f"No valid episodes in {dataset.h5_path}.")
 
