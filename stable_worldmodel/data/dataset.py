@@ -1,6 +1,7 @@
 """Dataset classes for episode-based reinforcement learning data."""
 
 import logging
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -38,6 +39,7 @@ class HDF5Dataset:
     ) -> None:
         self.h5_path = Path(cache_dir or get_cache_dir(), f'{name}.h5')
         self.h5_file: h5py.File | None = None
+        self._h5_pid: int | None = None
         self._cache: dict[str, np.ndarray] = {}
 
         with h5py.File(self.h5_path, 'r') as f:
@@ -64,6 +66,27 @@ class HDF5Dataset:
         if keys_to_merge:
             for target, source in keys_to_merge.items():
                 self.merge_col(source, target)
+
+        # Ensure no HDF5 handle stays open across DataLoader worker forks.
+        self._close()
+
+    def _close(self) -> None:
+        if self.h5_file is not None:
+            try:
+                self.h5_file.close()
+            except Exception:
+                pass
+            self.h5_file = None
+            self._h5_pid = None
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state['h5_file'] = None
+        state['_h5_pid'] = None
+        return state
+
+    def __del__(self) -> None:
+        self._close()
 
     def _setup_levels(self, level1: dict | None, **level_kwargs) -> None:
         def _normalize_level(level_cfg: dict | None, level_name: str) -> dict | None:
@@ -168,10 +191,16 @@ class HDF5Dataset:
         return chunk
 
     def _open(self) -> None:
+        pid = os.getpid()
+        if self.h5_file is not None and self._h5_pid != pid:
+            # Forked child inherited parent's handle; drop reference and reopen cleanly.
+            self.h5_file = None
+            self._h5_pid = None
         if self.h5_file is None:
             self.h5_file = h5py.File(
                 self.h5_path, 'r', swmr=True, rdcc_nbytes=256 * 1024 * 1024
             )
+            self._h5_pid = pid
 
     def _load_slice_with_levels(self, ep_dix: int, start: int) -> dict:
         # Return the full level-1 sequence covering the largest span; the model
@@ -216,10 +245,18 @@ class HDF5Dataset:
         )
         steps = {}
         for col in self._keys:
-            src = self._cache if col in self._cache else self.h5_file
-            data = src[col][g_start:g_end]
-            if col != 'action':
-                data = data[:: frameskip]
+            if col in self._cache:
+                data = self._cache[col][g_start:g_end]
+                if col != 'action':
+                    data = data[::frameskip]
+            else:
+                dset = self.h5_file[col]
+                if col != 'action' and int(frameskip) > 1:
+                    # Avoid libhdf5 strided-hyperslab scatter-gather (~100x slower on chunked Blosc).
+                    indices = range(int(g_start), int(g_end), int(frameskip))
+                    data = np.stack([dset[k] for k in indices], axis=0)
+                else:
+                    data = dset[int(g_start):int(g_end)]
 
             if data.dtype == np.object_ or data.dtype.kind in ('S', 'U'):
                 val = data[0] if len(data) > 0 else b''
