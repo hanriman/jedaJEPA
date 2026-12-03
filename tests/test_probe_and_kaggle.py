@@ -154,14 +154,35 @@ def test_kaggle_notebook_valid_json_and_python_syntax():
     nb = json.loads(nb_path.read_text())
     assert nb["nbformat"] == 4
     code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
-    assert len(code_cells) >= 4
+    assert len(code_cells) == 7
     for idx, cell in enumerate(code_cells):
         src = "".join(cell["source"])
         compile(src, f"kaggle_notebook_cell_{idx}", "exec")
-    # Ensure Cell 5 KAPPA_SWEEP forwards --smoke-test and --max-epochs.
-    last_cell_src = "".join(code_cells[-1]["source"])
-    assert "--smoke-test" in last_cell_src
-    assert "--max-epochs" in last_cell_src
+        assert "cell_timer(" in src, f"Code cell {idx + 1} missing cell_timer("
+
+    # Cell 1 initializes notebook start timer and cell_timer helper.
+    cell1_src = "".join(code_cells[0]["source"])
+    assert "NOTEBOOK_START_DT" in cell1_src
+    assert "[NOTEBOOK START]" in cell1_src
+
+    # Cell 4 is the separate test/smoke cell; Cell 5 is the separate full training cell.
+    cell4_src = "".join(code_cells[3]["source"])
+    cell5_src = "".join(code_cells[4]["source"])
+    assert "--smoke-test" in cell4_src
+    assert "RUN_FULL_TRAINING" in cell5_src
+    assert "--smoke-test" not in cell5_src
+
+    # Cell 6 handles KAPPA_SWEEP and forwards --smoke-test and --max-epochs.
+    cell6_src = "".join(code_cells[5]["source"])
+    assert "--smoke-test" in cell6_src
+    assert "--max-epochs" in cell6_src
+
+    # Cell 7 exports the final clean .zip and prints notebook end/total elapsed timing.
+    cell7_src = "".join(code_cells[6]["source"])
+    assert "export_clean_results_zip" in cell7_src
+    assert ".zip" in cell7_src
+    assert "[NOTEBOOK END]" in cell7_src
+    assert "[NOTEBOOK TOTAL ELAPSED]" in cell7_src
 
 
 def test_kappa_sweep_and_receding_horizon_distinct_eval_dirs(tmp_path: Path):

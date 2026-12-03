@@ -11,16 +11,15 @@ This guide covers running fast, reproducible Push-T **5k subset** (`Hanifanrn/pu
 1. Create a new Kaggle Notebook and select **`GPU T4 x2`** under Accelerator, with **Internet ON**.
 2. Open **Add-ons → Secrets** and add your HuggingFace token as `HF_TOKEN` (and optionally `WANDB_API_KEY` if you later enable `USE_WANDB = True`).
 3. Upload or open [`notebooks/kaggle_pusht5k_jedajepa.ipynb`](../notebooks/kaggle_pusht5k_jedajepa.ipynb).
-4. **Step 1 — 3-minute smoke gate:** Keep the default top-cell settings (`SMOKE_TEST = True`, `ARM = "3"`, `LEVELS = 3`) and run all cells. This verifies:
-   - `uv` Python 3.11 environment bootstrap (`--extra train --extra pusht --group dev`, skipping ~1.5 GB of `jax`/`flax`/`mujoco`).
+4. **Step 1 — Test & Smoke Gate (Cell 4):** Keep the default Cell 1 settings (`RUN_PYTEST_GATE = True`, `RUN_SMOKE_TEST = True`, `RUN_FULL_TRAINING = False`, `ARM = "3"`, `LEVELS = 3`) and run all cells. Cell 4 runs:
    - Full `pytest` suite (including 2-rank `gloo` DDP tests) **before** downloading the 9.1 GiB training file.
    - SHA-256 verified download of `Hanifanrn/pusht-5k` to `/tmp/hjepa_data` (`HJEPA_HOME`) + Push-T 50-task eval trajectories.
-   - 100-step 2-GPU DDP training (`64/GPU` = `128` global batch, `16-mixed`, auto ViT gradient checkpointing).
-   - 2-GPU sharded planning evaluation (2 tasks) + offline Latent X-Ray (`scripts/probe_latents.py`).
-5. **Step 2 — Full `pusht-5k` prototype runs:** Switch `SMOKE_TEST = False` and run:
+   - 100-step 2-GPU DDP smoke training (`64/GPU` = `128` global batch, `16-mixed`, auto ViT gradient checkpointing), 2-task sharded planning eval, and offline Latent X-Ray (`scripts/probe_latents.py`).
+5. **Step 2 — Actual Full Training Runs (Cell 5):** Switch `RUN_SMOKE_TEST = False` and `RUN_FULL_TRAINING = True` in Cell 1, and run:
    - **Arm `"3"` (`JedaJEPA Full`, $L=3$, `MAX_EPOCHS=5`)**
    - **Arm `"1b"` (`Fixed Stride + VarLoader Control`, $L=3$, `MAX_EPOCHS=5`)**
    - Optionally compare **Arm `"1a"` (Baseline H-JEPA)** and **Arm `"2"` (Uniform JedaJEPA)**, or bump `MAX_EPOCHS = 9` for full upstream Push-T epochs.
+6. **Step 3 — Results, Clean Zip & Timing Summary (Cells 6–7):** Every cell logs start/end wall-clock timestamps and elapsed duration; Cell 6 inspects `eval_*/metrics.yaml` + `latent_xray.json` (and optional `KAPPA_SWEEP`), and Cell 7 packages all clean outputs into `/kaggle/working/*_final.zip` followed by the full per-cell and total notebook timing breakdown.
 
 ---
 
