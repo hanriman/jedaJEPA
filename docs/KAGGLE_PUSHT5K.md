@@ -28,7 +28,7 @@ This guide covers running fast, reproducible Push-T **5k subset** (`Hanifanrn/pu
 The notebook delegates all orchestration to [`scripts/run_kaggle_pusht5k.py`](../scripts/run_kaggle_pusht5k.py), which you can also invoke directly from any shell:
 
 ```bash
-# 3-minute smoke test (L=3, Arm 3)
+# Smoke test (~10-15 min on T4 x2 at L=3, Arm 3)
 .venv/bin/python scripts/run_kaggle_pusht5k.py \
   --arm 3 --levels 3 --seed 42 --smoke-test \
   --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts \
@@ -59,9 +59,15 @@ The notebook delegates all orchestration to [`scripts/run_kaggle_pusht5k.py`](..
 
 ### Optional Checkpoint Backup & Logging
 
-- **Local by default:** Checkpoints and logs save to `/kaggle/working/ckpts/pusht5k/<model>/seed<seed>/` (symlinked from `$HJEPA_HOME/ckpts`), plus a clean `.zip` archive excluding `*_epoch_*_object.ckpt`, `*/checkpoints/last.ckpt`, and `*/lightning_resume/*`.
+- **Local by default:** Checkpoints and logs save to `/kaggle/working/ckpts/pusht5k/<model>/seed<seed>/` (symlinked from `$HJEPA_HOME/ckpts`), plus a clean `.zip` archive excluding `*_epoch_*_object.ckpt`, `*/checkpoints/last.ckpt`, and `*/lightning_resume/*`. Cell 7 also exports `/kaggle/working/<model>_seed<seed>_final.zip` (including any `KAPPA_SWEEP` evaluation directories).
 - **HuggingFace Hub backup:** Set `PUSH_CKPT_TO_HF = True` (or `--push-hf-repo Hanifanrn/jedajepa-pusht5k-ckpts`) to upload final checkpoints, normalizers, `surprise_stats.json`, eval metrics, and `latent_xray.json`.
 - **Weights & Biases:** Disabled (`WANDB_MODE=disabled`) by default; set `USE_WANDB = True` (or `--use-wandb`) with `WANDB_API_KEY` in Kaggle Secrets to enable.
+
+### Monitoring & Runtime Budgeting (`T4 x2`)
+
+- **Offline log polling:** When `USE_WANDB = False`, Lightning writes per-step metrics (`fit/loss`, `erank_min_level*`) to `lightning_logs/version_0/metrics.csv`, while `spt/runs/**/summary.json` retains only its 7 startup metadata keys. Seeing `summary keys=7` in `[poll]` is normal—tail `train.log` or inspect `metrics.csv` to view live step losses (`+ddp_timeout_sec=600` automatically aborts if DDP ever stalls).
+- **Sizing `MAX_EPOCHS` from the smoke gate:** On `pusht-5k` with `variable_length=true`, 1 epoch is ~3,700 optimizer steps. Multiply Cell 4's measured 100-step elapsed time by `~37` per epoch to choose a `MAX_EPOCHS` that fits comfortably inside Kaggle's 12-hour limit (or move 5–9 epoch runs to Colab `L4`/`A100`).
+- **Pre-flight Arm `1b` check:** Run one quick smoke pass with `ARM = "1b"`, `LEVELS = 3` alongside Arm `3` to verify fixed-shape non-elastic ring-buffer sync on real 2×T4 NCCL before launching multi-hour training.
 
 ---
 

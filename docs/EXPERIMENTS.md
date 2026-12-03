@@ -61,6 +61,15 @@ Reported sections in `latent_xray.json`:
 
 ---
 
+## Recommended Execution Roadmap (Next Steps)
+
+1. **Kaggle `T4 x2` Smoke & Throughput Gate:** Run Cell 4 (`RUN_SMOKE_TEST = True`) in `notebooks/kaggle_pusht5k_jedajepa.ipynb` for Arm `3` and Arm `1b` at $L=3$; confirm finite losses, `erank_uncentered > 1` across levels, `surprise_stats.json` creation, and measure 100-step throughput (`× 37` per epoch) to size `MAX_EPOCHS`.
+2. **Push-T `pusht-5k` Prototype (Gate 2, Seed 42):** Run Arm `1b` (evaluated at both `receding_horizon=2` and frequency-matched `--receding-horizon 1`) vs. Arm `3` + `KAPPA_SWEEP = [float('-inf'), 1.0, 1.5, 2.0, 3.0, float('inf')]` to chart the initial Success Rate vs. Planner TFLOPs Pareto frontier and confirm `contact_surprise_alignment.enrichment_ratio > 1.0`.
+3. **Multi-Benchmark Expansion & Gate 1 (FourRoom Distractors):** Add `fourroom_jedajepa_l2/l3.yaml`, `cube_jedajepa_l2/l3.yaml`, and `ant_jedajepa_l2/l3.yaml` train/eval configs plus the FourRoom distractor false-trigger diagnostic in `scripts/probe_latents.py`, then verify Gate 1 (Arm `3` slow-space vs. Arm `5` raw-space).
+4. **Full-Dataset 3-Seed Confirmation (Gates 3 & 4, Seeds 42/43/44):** Scale Arms `1a`, `1b`, `2`, `3` to full Push-T, FourRoom, Cube, and Visual AntMaze on A100/cluster GPUs; keep Phase 5 (Level-1 dynamic downshifting) deferred until Gate 3 clears.
+
+---
+
 ## Push-T 5k Experiment Log Template
 
 Record completed Kaggle `pusht-5k` runs here before promoting to full-dataset 3-seed confirmation on Colab `A100` / clusters:

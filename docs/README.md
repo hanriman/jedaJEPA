@@ -20,5 +20,6 @@
 - **Phase 1 (Variable-Length Episode Loader & Masked Training / Arm 1b):** Complete & verified (`tests/test_phase1_varloader.py`).
 - **Phase 2 ($\Delta t$-Conditioned World Model & Slow-Space Surprise Sampler):** Complete & verified (`tests/test_phase2_jedajepa.py`).
 - **Phase 3 (Elastic $M=8$ Planner & Surprise-Triggered Async Replanning):** Complete & verified (`tests/test_phase3_planner.py`).
-- **Phase 4 (Diagnostics & Kaggle `pusht-5k` Tooling):** `scripts/probe_latents.py`, `scripts/run_kaggle_pusht5k.py`, and `notebooks/kaggle_pusht5k_jedajepa.ipynb` complete & verified (`tests/test_probe_and_kaggle.py`). GPU benchmark runs ready to launch.
+- **Phase 4 (Diagnostics, Experimental-Validity Audit & Kaggle `pusht-5k` Tooling):** `scripts/probe_latents.py`, `scripts/run_kaggle_pusht5k.py`, and the 7-cell timed `notebooks/kaggle_pusht5k_jedajepa.ipynb` (separate test/training cells, per-cell/total timing, final `.zip` export) are complete & verified (`32/32` tests passing, including `BatchNorm1d` valid-frame/transition masking, Arm 1b DDP ring buffers, mode-isolated surprise calibration, and sweep directory isolation).
+  - *Next milestones:* Run Push-T `pusht-5k` GPU validation (`Arm 3` vs. `Arm 1b` + `KAPPA_SWEEP`), then add FourRoom/Cube/AntMaze configs and the FourRoom distractor false-trigger diagnostic for Gates 1–4.
 - **Phase 5 (Optional Level-1 Dynamic Downshifting):** Deferred until Gate 3 clears on GPU, per specification.
