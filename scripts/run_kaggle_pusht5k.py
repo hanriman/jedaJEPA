@@ -179,7 +179,7 @@ def build_arm_spec(
             "train_overrides": [
                 "elastic.eta_target=0.7",
                 "elastic.levels.level2.delta_min=1",
-                "elastic.duration_weighted_mse=true",
+                "elastic.duration_weighted_mse=auto",
             ],
             "eval_overrides": [
                 f"elastic_plan.kappa={2.0 if kappa is None else kappa}",
@@ -189,6 +189,11 @@ def build_arm_spec(
         raise ValueError(f"Unknown arm {arm!r}. Choose from: 1a, 1b, 2, 3, 4, 5, 6")
 
     if receding_horizon is not None:
+        if arm in ("2", "3", "4", "5", "6") and int(receding_horizon) != 1:
+            raise ValueError(
+                f"Elastic arm {arm!r} executes one Level-1 block per call for surprise checking "
+                f"and requires receding_horizon=1 (got {receding_horizon})."
+            )
         spec["eval_overrides"].append(
             f"hierarchical_plan_config.receding_horizon={int(receding_horizon)}"
         )
@@ -691,7 +696,10 @@ def main() -> None:
     )
 
     # 5) Offline Latent X-Ray + GD Landscape Audit + Contact-Surprise Diagnostics
-    xray_out = run_dir / "latent_xray.json"
+    is_sweep_eval = (
+        args.kappa is not None or args.receding_horizon is not None or args.eval_tag is not None
+    )
+    xray_out = (eval_out_dir / "latent_xray.json") if is_sweep_eval else (run_dir / "latent_xray.json")
     subprocess.run(
         [
             args.python_exe,

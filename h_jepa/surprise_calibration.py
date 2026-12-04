@@ -92,6 +92,7 @@ def calibrate_surprise_stats(
                 prev_proprio_emb=level_info.get("proprio_embed_1"),
                 surprise_mode=mode,
                 update_ema=False,
+                normalize_ema=False,
             )  # (B, seq_len), u[:, 0] == 0
 
             u_steps = u_full[:, 1:]
@@ -180,6 +181,7 @@ class SurpriseCalibrationCallback(Callback):
                 self.val_loader,
                 max_batches=self.max_batches,
             )
+            model.surprise_stats = stats
             out_path = save_surprise_stats(stats, self.run_dir)
             logging.info(
                 f"Saved offline val surprise calibration to {out_path}: "

@@ -265,6 +265,8 @@ def _ddp_jedajepa_worker(rank: int, world_size: int, init_file: str, ckpt_file: 
                     "q2_lens": j2_fresh.latent_action_queue_lens.tolist(),
                     "q3_equal": bool(torch.equal(j3.latent_action_queues, j3_fresh.latent_action_queues)),
                     "q3_lens": j3_fresh.latent_action_queue_lens.tolist(),
+                    "ema2_equal": bool(torch.equal(ddp_mod.module.model.surprise_ema_l2, fresh_model.surprise_ema_l2)),
+                    "ema2_init": fresh_model.surprise_ema_init_l2.tolist(),
                     "ema3_equal": bool(torch.equal(ddp_mod.module.model.surprise_ema_l3, fresh_model.surprise_ema_l3)),
                     "ema3_init": fresh_model.surprise_ema_init_l3.tolist(),
                 },
@@ -290,5 +292,67 @@ def test_ddp_jedajepa_and_checkpoint_roundtrip(tmp_path: Path):
     assert sum(res["q2_lens"]) > 0
     assert res["q3_equal"] is True
     assert sum(res["q3_lens"]) > 0
+    assert res["ema2_equal"] is True
+    assert any(res["ema2_init"])
     assert res["ema3_equal"] is True
     assert any(res["ema3_init"])
+
+
+def test_level2_ema_normalization_fp16_nan_resilience_and_val_eta_stationarity():
+    torch.manual_seed(77)
+    cfg = _make_tiny_jedajepa_cfg(
+        num_levels=2, eta_target=0.7, eta_warmup_start=0, eta_warmup_end=0
+    )
+    model, losses = create_world_model(cfg)
+    model.train()
+
+    B, T1, D = 4, 13, 32
+    emb = torch.randn(B, T1, D) * 5.0
+    act = torch.randn(B, T1, D)
+    valid_trans = torch.ones(B, T1 - 1, dtype=torch.bool)
+
+    # First call initializes surprise_ema_l2 and normalizes u_steps around ~1.0.
+    u_raw = model.compute_slow_surprise(
+        level=2, prev_emb=emb, prev_act=act, prev_valid_trans=valid_trans, update_ema=False, normalize_ema=False
+    )
+    u_norm = model.compute_slow_surprise(
+        level=2, prev_emb=emb, prev_act=act, prev_valid_trans=valid_trans, update_ema=True, normalize_ema=True
+    )
+    assert bool(model.surprise_ema_init_l2[0].item()) is True
+    assert abs(float(model.surprise_ema_l2[0].item()) - float(u_raw[:, 1:].mean().item())) < 1e-4
+    assert abs(float(u_norm[:, 1:].mean().item()) - 1.0) < 1e-4
+
+    # FP16 NaN/inf resilience: _sample_elastic_segments must not crash torch.multinomial.
+    u_corrupt = u_norm.clone()
+    u_corrupt[0, 1:] = float("nan")
+    u_corrupt[1, 1:] = float("inf")
+    t_slots, delta_trans, valid_state, vt = model._sample_elastic_segments(
+        u_tilde=u_corrupt,
+        prev_valid_len=torch.full((B,), T1, dtype=torch.long),
+        num_slots=4,
+        delta_min=2,
+        delta_max=4,
+        eta=0.7,
+        tau_surp=0.5,
+    )
+    assert valid_state[:, 0].all()
+    assert torch.isfinite(delta_trans.float()).all()
+
+    # Validation stage must force eta=0.0 (stationary uniform distribution) even at high global_step.
+    calls = []
+    orig_sampler = model._sample_elastic_segments
+
+    def _spy_sampler(*args, **kwargs):
+        calls.append(kwargs["eta"])
+        return orig_sampler(*args, **kwargs)
+
+    model._sample_elastic_segments = _spy_sampler
+    mod = SimpleNamespace(model=model, global_step=5000, log_dict=lambda *a, **kw: None, **losses)
+    batch = {
+        "pixels_level1": torch.randn(B, T1, 3, 28, 28),
+        "action_level1": torch.randn(B, T1, 10),
+        "valid_len": torch.full((B,), T1, dtype=torch.long),
+    }
+    hjepa_forward(mod, batch, "val", cfg, normalize_batch=lambda b: None)
+    hjepa_forward(mod, batch, "fit", cfg, normalize_batch=lambda b: None)
+    assert calls == [0.0, 0.7]

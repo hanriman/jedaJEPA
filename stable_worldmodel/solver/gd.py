@@ -301,12 +301,17 @@ class GradientSolver(torch.nn.Module):
         pred = getattr(inner, 'predictor', None)
         return self._count_matmul_params(pred)
 
-    def _estimate_step_auxiliary_params(self, info_dict: dict) -> tuple[int, int]:
-        """Return (action_embed_params_per_step, upper_projection_params_per_iter)."""
+    def _estimate_step_auxiliary_params(
+        self, info_dict: dict, planning_horizon: int
+    ) -> tuple[int, int, int, int, int]:
+        """Return (action_embed_params, upper_state_params, upper_state_steps, upper_act_params, upper_act_calls)."""
         inner = getattr(self.model, 'model', self.model)
         act_emb_params = self._count_matmul_params(getattr(inner, 'action_embed', None))
 
-        upper_params = 0
+        upper_state_params = 0
+        upper_state_steps = 0
+        upper_act_params = 0
+        upper_act_calls = 0
         upper_models = getattr(self.model, 'upper_models', None) or []
         use_upper = bool(info_dict.get('goal_embed_0_in_upper_space', False))
         if upper_models and use_upper:
@@ -314,12 +319,37 @@ class GradientSolver(torch.nn.Module):
             cur_level = int(getattr(inner, 'level', 1))
             n_up = max(1, min(len(upper_models), goal_level - cur_level))
             for idx in range(n_up):
-                upper_params += self._count_matmul_params(getattr(upper_models[idx], 'encoder', None))
+                upper_state_params += self._count_matmul_params(getattr(upper_models[idx], 'encoder', None))
+
+            upper_stride = max(1, int(getattr(upper_models[0], 'temporal_stride', 1)))
+            if bool(info_dict.get('dense_upper_goal_projection', False)):
+                upper_state_steps = int(planning_horizon) + 1
+            else:
+                upper_state_steps = (int(planning_horizon) // upper_stride) + 1
+
             if float(info_dict.get('action_cost_weight', 0.0)) != 0.0:
-                upper_params += self._count_matmul_params(
+                upper_act_params = self._count_matmul_params(
                     getattr(upper_models[0], 'action_encoder', None)
                 )
-        return act_emb_params, upper_params
+                if upper_act_params > 0:
+                    if (
+                        info_dict.get('target_delta_t') is not None
+                        or getattr(upper_models[0], 'elastic_enabled', False)
+                    ):
+                        delta_max = int(
+                            getattr(upper_models[0], 'delta_max', None) or upper_stride
+                        )
+                        upper_act_calls = max(1, delta_max)
+                    else:
+                        n_chunks = max(1, int(planning_horizon) // upper_stride)
+                        upper_act_calls = n_chunks * upper_stride
+        return (
+            act_emb_params,
+            upper_state_params,
+            upper_state_steps,
+            upper_act_params,
+            upper_act_calls,
+        )
 
     @property
     def n_envs(self) -> int:
@@ -447,7 +477,7 @@ class GradientSolver(torch.nn.Module):
     ) -> dict:
         """Solve the planning problem using gradient descent."""
         start_time = time.time()
-        cost_last_n = max(1, int(self._config.cost_last_n))
+        cost_last_n = max(1, int(info_dict.get('cost_last_n', self._config.cost_last_n)))
         intermediate_cost_weight = float(self._config.intermediate_cost_weight)
         if planning_horizon is None:
             planning_horizon = get_planning_horizon(
@@ -632,13 +662,23 @@ class GradientSolver(torch.nn.Module):
         bwd_calls = total_iters * int(self.num_samples) * int(planning_horizon)
         hit_max = [int(it >= int(self.n_steps)) for it in per_env_iters]
         pred_params = self._estimate_predictor_param_count()
-        act_emb_params, upper_proj_params = self._estimate_step_auxiliary_params(info_dict)
+        (
+            act_emb_params,
+            upper_state_params,
+            upper_state_steps,
+            upper_act_params,
+            upper_act_calls,
+        ) = self._estimate_step_auxiliary_params(info_dict, planning_horizon)
         pred_flops = (2 * fwd_calls + 4 * bwd_calls) * pred_params
         aux_step_flops = (2 * fwd_calls + 4 * bwd_calls) * act_emb_params
-        # Upper state/action projection runs once per sample per GD step (+ final eval pass).
-        upper_fwd = (total_iters + total_envs) * int(self.num_samples) * (int(planning_horizon) + 1)
-        upper_bwd = total_iters * int(self.num_samples) * (int(planning_horizon) + 1)
-        upper_flops = (2 * upper_fwd + 4 * upper_bwd) * upper_proj_params
+        upper_state_fwd = (total_iters + total_envs) * int(self.num_samples) * upper_state_steps
+        upper_state_bwd = total_iters * int(self.num_samples) * upper_state_steps
+        upper_act_fwd = (total_iters + total_envs) * int(self.num_samples) * upper_act_calls
+        upper_act_bwd = total_iters * int(self.num_samples) * upper_act_calls
+        upper_flops = (
+            (2 * upper_state_fwd + 4 * upper_state_bwd) * upper_state_params
+            + (2 * upper_act_fwd + 4 * upper_act_bwd) * upper_act_params
+        )
         pred_tflops = float(pred_flops) / 1e12
         est_tflops = float(pred_flops + aux_step_flops + upper_flops) / 1e12
 

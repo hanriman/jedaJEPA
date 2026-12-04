@@ -60,6 +60,9 @@ def test_probe_latents_end_to_end(tmp_path: Path):
     assert "level1" in loaded["monotonicity"]
     assert loaded["gd_landscape"]["n_trials"] == 2
     assert loaded["contact_surprise_alignment"]["available"] is True
+    assert loaded["contact_surprise_alignment"]["surprise_mode"] == "slow"
+    assert "onset_enrichment_ratio" in loaded["contact_surprise_alignment"]
+    assert "mannwhitneyu_p" in loaded["contact_surprise_alignment"]
 
 
 def test_kaggle_arm_specs_and_hydra_configs_exist():
@@ -198,3 +201,10 @@ def test_kappa_sweep_and_receding_horizon_distinct_eval_dirs(tmp_path: Path):
     d_default = resolve_eval_out_dir(tmp_path, spec1b_rh1)
     d_rh1 = resolve_eval_out_dir(tmp_path, spec1b_rh1, receding_horizon=1)
     assert d_default != d_rh1 and d_rh1.name.endswith("_rh1")
+
+    with pytest.raises(ValueError, match="receding_horizon=1"):
+        build_arm_spec("3", 3, receding_horizon=2)
+
+    spec6 = build_arm_spec("6", 3)
+    assert "elastic.duration_weighted_mse=auto" in spec6["train_overrides"]
+    assert "elastic.duration_weighted_mse=true" not in spec6["train_overrides"]

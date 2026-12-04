@@ -26,7 +26,7 @@ import hdf5plugin  # noqa: F401
 import numpy as np
 import torch
 import torch.nn.functional as F
-from scipy.stats import pearsonr, spearmanr
+from scipy.stats import mannwhitneyu, pearsonr, spearmanr
 from sklearn.linear_model import RidgeCV
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
@@ -38,6 +38,7 @@ for p in (str(REPO_ROOT), str(REPO_ROOT / "h_jepa")):
 
 from data import IMAGENET_STATS, NORMALIZER_ARTIFACT_FILENAME, load_normalizer_artifact  # noqa: E402
 from loss import rankme_effective_rank  # noqa: E402
+from surprise_calibration import load_surprise_stats, surprise_stats_filename  # noqa: E402
 
 
 def _resolve_device(device_arg: str) -> torch.device:
@@ -429,16 +430,27 @@ def _eval_contact_surprise_alignment(
     *,
     device: torch.device,
     kappa: float = 2.0,
+    ep_block_ori_list: list[np.ndarray] | None = None,
+    calibrated_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Measure alignment between slow-space surprise u_t^(2) and ground-truth Push-T
-    object-contact / block-motion onset vs free-space arm motion."""
+    object-contact / block-motion (translation + rotation) & onset vs free-space arm motion."""
     if model.num_levels < 2 or not ep_block_xy_list:
         return {"available": False}
 
     j1 = model.get_level(1)
+    surprise_mode = str(
+        getattr(model, "elastic_cfg", {}).get("surprise_mode", "slow")
+    ).strip().lower()
     all_u = []
     all_contact = []
-    for z1, act_blk, bxy in zip(ep_z1_list, ep_act_blocks_list, ep_block_xy_list):
+    all_onset = []
+    ori_iter = (
+        ep_block_ori_list
+        if ep_block_ori_list and len(ep_block_ori_list) == len(ep_block_xy_list)
+        else [None] * len(ep_block_xy_list)
+    )
+    for z1, act_blk, bxy, bori in zip(ep_z1_list, ep_act_blocks_list, ep_block_xy_list, ori_iter):
         T = z1.size(0)
         if T <= 2:
             continue
@@ -448,27 +460,58 @@ def _eval_contact_surprise_alignment(
             level=2,
             prev_emb=z1_dev,
             prev_act=a1_emb,
+            surprise_mode=surprise_mode,
             update_ema=False,
+            normalize_ema=False,
         )[0, 1:].cpu().numpy()  # length T - 1
 
-        # Block displacement between consecutive Level-1 frames indicates active contact/pushing.
+        # Block translation or rotation between consecutive Level-1 frames indicates contact.
         disp = np.linalg.norm(bxy[1:] - bxy[:-1], axis=-1)
         contact = disp > 1e-3
+        if bori is not None and len(bori) == len(bxy):
+            ori_arr = bori.reshape(len(bori), -1)
+            ori_disp = np.linalg.norm(ori_arr[1:] - ori_arr[:-1], axis=-1)
+            contact = contact | (ori_disp > 1e-3)
+        # Contact onset / state transition frames (free <-> pushing).
+        prev_contact = np.concatenate([[False], contact[:-1]])
+        onset = contact & (~prev_contact)
         all_u.append(u_full)
         all_contact.append(contact)
+        all_onset.append(onset)
 
     if not all_u:
         return {"available": False}
 
     u = np.concatenate(all_u)
     c = np.concatenate(all_contact)
-    mu = float(np.mean(u))
-    sigma = max(float(np.std(u)), 1e-6)
+    o = np.concatenate(all_onset)
+    used_calibrated = False
+    if (
+        calibrated_stats is not None
+        and "mu_u2" in calibrated_stats
+        and "sigma_u2" in calibrated_stats
+    ):
+        mu = float(calibrated_stats["mu_u2"])
+        sigma = max(float(calibrated_stats["sigma_u2"]), 1e-6)
+        used_calibrated = True
+    else:
+        mu = float(np.mean(u))
+        sigma = max(float(np.std(u)), 1e-6)
     spikes = u > (mu + kappa * sigma)
 
     contact_u = float(np.mean(u[c])) if c.any() else float("nan")
     free_u = float(np.mean(u[~c])) if (~c).any() else float("nan")
+    onset_u = float(np.mean(u[o])) if o.any() else float("nan")
     enrichment = contact_u / max(free_u, 1e-8) if np.isfinite(contact_u) and np.isfinite(free_u) else float("nan")
+    onset_enrichment = onset_u / max(free_u, 1e-8) if np.isfinite(onset_u) and np.isfinite(free_u) else float("nan")
+    if c.any() and (~c).any():
+        try:
+            mwu_p = float(mannwhitneyu(u[c], u[~c], alternative="greater").pvalue)
+        except Exception:
+            mwu_p = float("nan")
+    else:
+        mwu_p = float("nan")
+
     tp = int((spikes & c).sum())
     fp = int((spikes & ~c).sum())
     fn = int((~spikes & c).sum())
@@ -476,6 +519,8 @@ def _eval_contact_surprise_alignment(
     iou = tp / max(tp + fp + fn, 1)
     return {
         "available": True,
+        "surprise_mode": surprise_mode,
+        "used_calibrated_stats": used_calibrated,
         "n_steps": int(u.size),
         "contact_frac": float(c.mean()),
         "mu_u2": mu,
@@ -483,6 +528,9 @@ def _eval_contact_surprise_alignment(
         "contact_mean_u2": contact_u,
         "free_space_mean_u2": free_u,
         "enrichment_ratio": float(enrichment),
+        "onset_mean_u2": onset_u,
+        "onset_enrichment_ratio": float(onset_enrichment),
+        "mannwhitneyu_p": mwu_p,
         "spike_precision": float(precision),
         "spike_iou": float(iou),
         "kappa": float(kappa),
@@ -537,6 +585,7 @@ def run_latent_xray(
         ep_act_blocks: list[torch.Tensor] = []
         ep_spatial: list[np.ndarray] = []
         ep_block_xy: list[np.ndarray] = []
+        ep_block_ori: list[np.ndarray] = []
 
         for ep in range(n_eps):
             L = int(ep_len[ep])
@@ -578,6 +627,10 @@ def run_latent_xray(
             if "state" in non_pixel_cols and non_pixel_cols["state"].shape[-1] >= 4:
                 ep_spatial.append(non_pixel_cols["state"][frame_rows, :4].astype(np.float32))
                 ep_block_xy.append(non_pixel_cols["state"][frame_rows, 2:4].astype(np.float32))
+                if "block_ori" in non_pixel_cols:
+                    ep_block_ori.append(non_pixel_cols["block_ori"][frame_rows].astype(np.float32))
+                elif non_pixel_cols["state"].shape[-1] >= 5:
+                    ep_block_ori.append(non_pixel_cols["state"][frame_rows, 4:5].astype(np.float32))
             elif "xy" in non_pixel_cols:
                 ep_spatial.append(non_pixel_cols["xy"][frame_rows].astype(np.float32))
 
@@ -627,8 +680,19 @@ def run_latent_xray(
     )
 
     # 5) Contact-surprise alignment
+    surprise_mode = str(
+        getattr(model, "elastic_cfg", {}).get("surprise_mode", "slow")
+    ).strip().lower()
+    stats_path = ckpt_path.parent / surprise_stats_filename(surprise_mode)
+    calibrated_stats = load_surprise_stats(stats_path) if stats_path.exists() else None
     contact_alignment = _eval_contact_surprise_alignment(
-        model, ep_post_by_level[1], ep_act_blocks, ep_block_xy, device=dev
+        model,
+        ep_post_by_level[1],
+        ep_act_blocks,
+        ep_block_xy,
+        device=dev,
+        ep_block_ori_list=ep_block_ori,
+        calibrated_stats=calibrated_stats,
     )
 
     report = {

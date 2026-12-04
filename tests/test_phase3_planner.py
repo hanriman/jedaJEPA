@@ -367,3 +367,133 @@ def test_surprise_calibration_mode_mismatch_protection(tmp_path: Path):
     _attach_surprise_calibration(cfg_raw, model, solver_raw)
     assert solver_raw.surprise_mode == "raw"
     assert abs(solver_raw.mu_u2 - 9.99) < 1e-6
+
+
+def test_elastic_l1_subgoal_cost_last_n_and_receding_horizon_guard():
+    model = _build_populated_elastic_model(num_levels=2)
+    solver = _build_test_solver(model, beta1=0.2, kappa=float("inf"))
+
+    seen_l1_infos = []
+    orig_l1_solve = solver.level_solvers[1].solve
+
+    def _spy_l1_solve(info_dict, **kwargs):
+        seen_l1_infos.append(dict(info_dict))
+        return orig_l1_solve(info_dict, **kwargs)
+
+    solver.level_solvers[1].solve = _spy_l1_solve
+
+    # Step 0 with sufficient budget: Level 2 produces an unanchored subgoal -> Level 1 must score cost_last_n=1.
+    solver.solve(_make_plan_info(), steps_taken=0, eval_budget=90)
+    assert seen_l1_infos[-1].get("cost_last_n") == 1
+
+    # Hold step: still tracking unanchored subgoal -> cost_last_n=1.
+    solver.solve(_make_plan_info(), steps_taken=5, eval_budget=90)
+    assert seen_l1_infos[-1].get("cost_last_n") == 1
+
+    # End of episode where Level 2 is skipped (rem_l1_blocks = 1 < delta_min = 2):
+    # Level 1 aims at the true stationary goal -> must NOT override cost_last_n to 1.
+    solver.reset()
+    solver.solve(_make_plan_info(), steps_taken=85, eval_budget=90)
+    assert "cost_last_n" not in seen_l1_infos[-1]
+
+    # Passing receding_horizon != 1 on an elastic solver must raise a clear ValueError.
+    bad_cfg = HierarchicalPlanConfig(
+        receding_horizon=2,
+        levels=tuple(
+            PlanConfig(
+                horizon=c.horizon,
+                receding_horizon=2,
+                action_block=c.action_block,
+                action_dim=c.action_dim,
+                cost_last_n=c.cost_last_n,
+                action_cost_weight=c.action_cost_weight,
+            )
+            for c in solver._config.levels
+        ),
+    )
+    solver.configure(
+        action_space=gym.spaces.Box(low=-1.0, high=1.0, shape=(1, 2), dtype=np.float32),
+        n_envs=1,
+        config=bad_cfg,
+    )
+    with pytest.raises(ValueError, match="receding_horizon == 1"):
+        solver.solve(_make_plan_info(), steps_taken=0, eval_budget=90)
+
+
+def test_in_memory_planning_eval_calibration_and_upper_flops_accounting(tmp_path: Path):
+    from types import SimpleNamespace
+    from planning_eval import _attach_surprise_calibration
+    from utils import PlanningEvalCallback
+
+    model = _build_populated_elastic_model(num_levels=2)
+    # 1) In-memory stats + results_dir parent lookup when cfg.policy is None.
+    model.surprise_stats = {"mu_u2": 2.34, "sigma_u2": 0.56, "count": 50, "surprise_mode": "slow"}
+    solver = _build_test_solver(model, kappa=2.0)
+    cfg_none = OmegaConf.create({
+        "policy": None,
+        "cache_dir": str(tmp_path),
+        "elastic_plan": {"enabled": True, "surprise_mode": "slow"},
+        "dataset": {"stats": "nonexistent_train"},
+        "eval": {"dataset_name": "nonexistent_train"},
+    })
+    _attach_surprise_calibration(cfg_none, model, solver, results_dir=tmp_path / "planning_eval" / "epoch_0001")
+    assert abs(solver.mu_u2 - 2.34) < 1e-6
+
+    # Disk lookup in results_dir.parent.parent when model.surprise_stats is absent.
+    delattr(model, "surprise_stats")
+    save_surprise_stats({"mu_u2": 3.45, "sigma_u2": 0.67, "count": 50, "surprise_mode": "raw"}, tmp_path)
+    solver_raw = _build_test_solver(model, kappa=2.0)
+    solver_raw.surprise_mode = "raw"
+    cfg_raw = OmegaConf.create({
+        "policy": None,
+        "cache_dir": str(tmp_path),
+        "elastic_plan": {"enabled": True, "surprise_mode": "raw"},
+        "dataset": {"stats": "nonexistent_train"},
+        "eval": {"dataset_name": "nonexistent_train"},
+    })
+    _attach_surprise_calibration(
+        cfg_raw, model, solver_raw, results_dir=tmp_path / "planning_eval" / "epoch_0001"
+    )
+    assert abs(solver_raw.mu_u2 - 3.45) < 1e-6
+
+    # 2) PlanningEvalCallback propagates model.elastic_cfg["surprise_mode"] == "raw".
+    model.elastic_cfg["surprise_mode"] = "raw"
+    captured = {}
+
+    def _fake_load_eval(config_name=None):
+        return OmegaConf.create({
+            "elastic_plan": {"enabled": True, "surprise_mode": "slow", "kappa": 2.0},
+            "solver": {"solvers": {"level1": {"seed": 0}, "level2": {"seed": 0}}},
+        })
+
+    import planning_eval as pe_mod
+    orig_load, orig_run = pe_mod.load_eval_config, pe_mod.run_planning_eval
+    pe_mod.load_eval_config = _fake_load_eval
+    pe_mod.run_planning_eval = lambda c, model=None, results_dir=None: captured.setdefault("cfg", c) or {"success_rate": 0.0}
+    try:
+        cb = PlanningEvalCallback(
+            enabled=True,
+            eval_cfg=OmegaConf.create({"config_name": "pusht_jedajepa_l2"}),
+            run_dir=tmp_path,
+            seed=42,
+        )
+        trainer = SimpleNamespace(logger=None, global_step=10)
+        pl_module = SimpleNamespace(model=model)
+        cb._run_eval(trainer, pl_module, epoch=1)
+        assert captured["cfg"].elastic_plan.surprise_mode == "raw"
+    finally:
+        pe_mod.load_eval_config, pe_mod.run_planning_eval = orig_load, orig_run
+
+    # 3) GradientSolver upper_flops accounting: action_encoder is NOT multiplied by (H + 1).
+    l1_solver = solver.level_solvers[1]
+    info_elastic = {"goal_embed_0_in_upper_space": True, "dense_upper_goal_projection": True, "action_cost_weight": 0.2, "target_delta_t": 4}
+    _, _, st_steps_el, _, act_calls_el = l1_solver._estimate_step_auxiliary_params(info_elastic, planning_horizon=4)
+    assert st_steps_el == 5
+    assert act_calls_el == 4  # delta_max=4 for one macro chunk, not 5 * ...
+
+    info_strided = {"goal_embed_0_in_upper_space": True, "dense_upper_goal_projection": False, "action_cost_weight": 0.2}
+    _, _, st_steps_st, _, act_calls_st = l1_solver._estimate_step_auxiliary_params(info_strided, planning_horizon=4)
+    # Upper model has temporal_stride=1 in elastic config, or stride=2 in baseline:
+    upper_stride = max(1, int(l1_solver.model.upper_models[0].temporal_stride))
+    assert st_steps_st == (4 // upper_stride) + 1
+    assert act_calls_st == max(1, 4 // upper_stride) * upper_stride

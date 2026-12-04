@@ -33,9 +33,20 @@ class HJEPA(nn.Module):
 		self.elastic_cfg = dict(elastic_cfg) if elastic_cfg is not None else {}
 		self.elastic_enabled = bool(self.elastic_cfg.get("enabled", False))
 
-		# Register fixed-shape per-duration surprise EMA buffers for upper levels (l >= 3)
+		# Register fixed-shape per-duration surprise EMA buffers for upper levels (l >= 2)
 		# so checkpoints and DDP broadcast_buffers=True preserve them cleanly.
 		if self.elastic_enabled:
+			if self.num_levels >= 2:
+				self.register_buffer(
+					"surprise_ema_l2",
+					torch.ones(1, dtype=torch.float32),
+					persistent=True,
+				)
+				self.register_buffer(
+					"surprise_ema_init_l2",
+					torch.zeros(1, dtype=torch.bool),
+					persistent=True,
+				)
 			for level in range(3, self.num_levels + 1):
 				prev_jepa = self.jepas[level - 2]
 				if getattr(prev_jepa, "elastic_enabled", False):
@@ -451,6 +462,7 @@ class HJEPA(nn.Module):
 		prev_proprio_emb: torch.Tensor | None = None,
 		surprise_mode: str | None = None,
 		update_ema: bool | None = None,
+		normalize_ema: bool = True,
 	) -> torch.Tensor:
 		"""Compute strictly causal, stop-gradient slow-space surprise u_t^(level)
 		of shape (B, L_prev) where index 0 is 0.0 and index t >= 1 measures
@@ -498,36 +510,57 @@ class HJEPA(nn.Module):
 			finally:
 				upper_jepa.encoder.train(was_training)
 
-		# Per-duration EMA normalization for deeper transitions (level >= 3).
-		ema_name = f"surprise_ema_l{level}"
-		init_name = f"surprise_ema_init_l{level}"
-		if level >= 3 and prev_delta_trans is not None and hasattr(self, ema_name):
-			ema_buf = getattr(self, ema_name)
-			init_buf = getattr(self, init_name)
-			prev_dmin = int(getattr(prev_jepa, "delta_min", 2))
-			prev_dmax = int(getattr(prev_jepa, "delta_max", prev_dmin + ema_buf.numel() - 1))
-			dt_idx = (prev_delta_trans[:, : L_prev - 1].long() - prev_dmin).clamp(0, prev_dmax - prev_dmin)
-
+		# Running EMA normalization: keeps softmax temperature (tau_surp=0.5) scale-invariant
+		# across latent dim D, training progress, Arm 3 vs Arm 5, and per-duration at l >= 3.
+		if normalize_ema:
 			do_update = self.training if update_ema is None else bool(update_ema)
-			if do_update:
-				decay = float(self.elastic_cfg.get("ema_decay", 0.99))
-				vt = (
-					torch.ones_like(dt_idx, dtype=torch.bool)
-					if prev_valid_trans is None
-					else prev_valid_trans[:, : L_prev - 1].bool()
-				)
-				for idx in range(ema_buf.numel()):
-					sel = vt & (dt_idx == idx)
+			decay = float(self.elastic_cfg.get("ema_decay", 0.99))
+			if level == 2 and hasattr(self, "surprise_ema_l2"):
+				ema_buf = self.surprise_ema_l2
+				init_buf = self.surprise_ema_init_l2
+				if do_update:
+					vt = (
+						torch.ones_like(u_steps, dtype=torch.bool)
+						if prev_valid_trans is None
+						else prev_valid_trans[:, : L_prev - 1].bool()
+					)
+					sel = vt & torch.isfinite(u_steps)
 					if sel.any():
 						batch_mean = u_steps[sel].mean()
-						if not bool(init_buf[idx].item()):
-							ema_buf[idx] = batch_mean.clamp_min(1e-4)
-							init_buf[idx] = True
+						if not bool(init_buf[0].item()):
+							ema_buf[0] = batch_mean.clamp_min(1e-4)
+							init_buf[0] = True
 						else:
-							ema_buf[idx] = decay * ema_buf[idx] + (1.0 - decay) * batch_mean.clamp_min(1e-4)
+							ema_buf[0] = decay * ema_buf[0] + (1.0 - decay) * batch_mean.clamp_min(1e-4)
+				u_steps = u_steps / (ema_buf[0].clamp_min(1e-4) + 1e-6)
+			else:
+				ema_name = f"surprise_ema_l{level}"
+				init_name = f"surprise_ema_init_l{level}"
+				if level >= 3 and prev_delta_trans is not None and hasattr(self, ema_name):
+					ema_buf = getattr(self, ema_name)
+					init_buf = getattr(self, init_name)
+					prev_dmin = int(getattr(prev_jepa, "delta_min", 2))
+					prev_dmax = int(getattr(prev_jepa, "delta_max", prev_dmin + ema_buf.numel() - 1))
+					dt_idx = (prev_delta_trans[:, : L_prev - 1].long() - prev_dmin).clamp(0, prev_dmax - prev_dmin)
 
-			denom = ema_buf[dt_idx].clamp_min(1e-4)
-			u_steps = u_steps / (denom + 1e-6)
+					if do_update:
+						vt = (
+							torch.ones_like(dt_idx, dtype=torch.bool)
+							if prev_valid_trans is None
+							else prev_valid_trans[:, : L_prev - 1].bool()
+						)
+						for idx in range(ema_buf.numel()):
+							sel = vt & (dt_idx == idx) & torch.isfinite(u_steps)
+							if sel.any():
+								batch_mean = u_steps[sel].mean()
+								if not bool(init_buf[idx].item()):
+									ema_buf[idx] = batch_mean.clamp_min(1e-4)
+									init_buf[idx] = True
+								else:
+									ema_buf[idx] = decay * ema_buf[idx] + (1.0 - decay) * batch_mean.clamp_min(1e-4)
+
+					denom = ema_buf[dt_idx].clamp_min(1e-4)
+					u_steps = u_steps / (denom + 1e-6)
 
 		u_full = u_steps.new_zeros(B, L_prev)
 		u_full[:, 1:] = u_steps
@@ -571,16 +604,24 @@ class HJEPA(nn.Module):
 				p_unif = valid_f / valid_f.sum(dim=1, keepdim=True).clamp_min(1.0)
 				if eta > 0.0:
 					cand_u = torch.gather(u_tilde, 1, cand_t.clamp(max=L_prev - 1))
+					cand_u = torch.nan_to_num(cand_u, nan=0.0, posinf=50.0, neginf=0.0)
 					logits = (cand_u / max(float(tau_surp), 1e-4)).masked_fill(~cand_valid, -1e9)
 					p_surp = torch.softmax(logits, dim=-1) * valid_f
 					p_surp = p_surp / p_surp.sum(dim=1, keepdim=True).clamp_min(1e-8)
 					probs = (1.0 - float(eta)) * p_unif + float(eta) * p_surp
 				else:
 					probs = p_unif
-				# Safe fallback distribution for invalid rows (will be masked out).
+				# Safe fallback distribution for invalid or non-finite rows (FP16 transient overflow).
 				fallback = torch.zeros_like(probs)
 				fallback[:, 0] = 1.0
-				probs = torch.where(any_valid[:, None], probs, fallback)
+				safe_fallback = torch.where(any_valid[:, None], p_unif, fallback)
+				row_ok = (
+					any_valid
+					& torch.isfinite(probs).all(dim=1)
+					& (probs >= 0.0).all(dim=1)
+					& (probs.sum(dim=1) > 0.0)
+				)
+				probs = torch.where(row_ok[:, None], probs, safe_fallback)
 				probs = probs / probs.sum(dim=1, keepdim=True).clamp_min(1e-8)
 				chosen_idx = torch.multinomial(probs, num_samples=1).squeeze(-1)
 
@@ -724,6 +765,7 @@ class HJEPA(nn.Module):
 		info: dict,
 		sparse_level1_encode: bool = True,
 		global_step: int | None = None,
+		eta_override: float | None = None,
 	) -> dict:
 		"""Encode the level-1 sequence ("pixels_level1", "action_level1") through
 		all levels and randomly crop each level's outputs to its target length."""
@@ -769,7 +811,7 @@ class HJEPA(nn.Module):
 		t_slots_map: dict[int, torch.Tensor] = {}
 		surprise_map: dict[int, torch.Tensor] = {}
 
-		eta = self.current_eta(global_step)
+		eta = float(eta_override) if eta_override is not None else self.current_eta(global_step)
 		tau_surp = float(self.elastic_cfg.get("tau_surp", 0.5))
 
 		for level in range(2, self.num_levels + 1):

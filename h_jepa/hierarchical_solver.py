@@ -283,6 +283,11 @@ class HierarchicalSolver:
                 "variable integer horizons; it requires num_envs == 1 "
                 f"(got {obs_embeddings['embed_1'].size(0)}). Run evaluation with eval.chunk_size=1."
             )
+        if self._config is not None and int(getattr(self._config, "receding_horizon", 1)) != 1:
+            raise ValueError(
+                "Elastic surprise-triggered async replanning executes one Level-1 block per call "
+                f"and requires receding_horizon == 1 (got {self._config.receding_horizon})."
+            )
 
         action_block = max(1, int(self._level_plan_config(1).action_block))
         rem_env_steps = max(1, int(eval_budget) - int(steps_taken))
@@ -443,6 +448,10 @@ class HierarchicalSolver:
                 level1_info['goal_embed_0_in_upper_space'] = True
                 level1_info['dense_upper_goal_projection'] = True
                 level1_info['target_delta_t'] = int(self._active_delta0)
+                if not self._cached_upper_anchored:
+                    # Intermediate moving Level-2 subgoal predicts exact arrival at t + delta0;
+                    # score strictly the terminal state so earlier frames aren't penalized or beta_1 halved.
+                    level1_info['cost_last_n'] = 1
                 l1_horizon = max(1, min(int(self._active_delta0), rem_l1_blocks))
         else:
             # Hold upper subgoal: skip levels L..2 and replan ONLY Level 1 over remaining suffix.
@@ -455,6 +464,8 @@ class HierarchicalSolver:
             level1_info['goal_embed_0_in_upper_space'] = True
             level1_info['dense_upper_goal_projection'] = True
             level1_info['target_delta_t'] = int(self._active_delta0)
+            if not self._cached_upper_anchored:
+                level1_info['cost_last_n'] = 1
             if self._prefix_l1_actions:
                 level1_info['prefix_actions'] = torch.cat(self._prefix_l1_actions, dim=1)
             l1_horizon = max(1, min(int(self._active_delta0) - self._elapsed_e, rem_l1_blocks))

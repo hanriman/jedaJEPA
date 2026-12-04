@@ -1,3 +1,4 @@
+import math
 import os
 import shlex
 import subprocess
@@ -9,6 +10,7 @@ import hydra
 import numpy as np
 import stable_worldmodel as swm
 import torch
+from loguru import logger as logging
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from omegaconf import DictConfig, OmegaConf
 from sklearn import preprocessing
@@ -209,7 +211,12 @@ def load_model(cfg: DictConfig, model=None):
     return model
 
 
-def _attach_surprise_calibration(cfg: DictConfig, model, solver) -> None:
+def _attach_surprise_calibration(
+    cfg: DictConfig,
+    model,
+    solver,
+    results_dir: Path | None = None,
+) -> None:
     """Load offline validation surprise calibration or lazily compute & cache it if missing."""
     if not getattr(solver, "elastic_enabled", False):
         return
@@ -238,6 +245,33 @@ def _attach_surprise_calibration(cfg: DictConfig, model, solver) -> None:
                 stats["mu_u2"], stats["sigma_u2"], cached_mode
             )
             return
+
+    # Check in-memory stats attached by SurpriseCalibrationCallback on the live model.
+    mem_stats = getattr(model, "surprise_stats", None)
+    if isinstance(mem_stats, dict) and "mu_u2" in mem_stats and "sigma_u2" in mem_stats:
+        mem_mode = str(mem_stats.get("surprise_mode", "slow")).strip().lower()
+        if mem_mode == desired_mode:
+            solver.set_surprise_stats(
+                mem_stats["mu_u2"], mem_stats["sigma_u2"], mem_mode
+            )
+            return
+
+    # Check results_dir and its immediate parents (e.g. PlanningEvalCallback writes
+    # into <run_dir>/planning_eval/epoch_XXXX while SurpriseCalibrationCallback saves
+    # into <run_dir>/surprise_stats*.json).
+    if results_dir is not None and not explicit_path:
+        res_p = Path(results_dir)
+        for cand_dir in (res_p, res_p.parent, res_p.parent.parent):
+            for fname in (mode_filename, SURPRISE_STATS_FILENAME):
+                cand = cand_dir / fname
+                if cand.exists():
+                    stats = load_surprise_stats(cand)
+                    cached_mode = str(stats.get("surprise_mode", "slow")).strip().lower()
+                    if cached_mode == desired_mode:
+                        solver.set_surprise_stats(
+                            stats["mu_u2"], stats["sigma_u2"], cached_mode
+                        )
+                        return
 
     # Lazy calibration fallback on validation split when mode-matched stats do not exist yet.
     val_name = elastic_plan.get("val_dataset_name", None) if hasattr(elastic_plan, "get") else None
@@ -308,17 +342,26 @@ def _attach_surprise_calibration(cfg: DictConfig, model, solver) -> None:
         solver.set_surprise_stats(
             stats["mu_u2"], stats["sigma_u2"], stats.get("surprise_mode", desired_mode)
         )
-        if stats_path is not None:
+        save_dir = stats_path.parent if stats_path is not None else (Path(results_dir) if results_dir is not None else None)
+        if save_dir is not None:
             try:
-                save_surprise_stats(stats, stats_path.parent, filename=mode_filename)
+                save_surprise_stats(stats, save_dir, filename=mode_filename)
             except Exception:
                 pass
+        return
+
+    if not math.isinf(float(getattr(solver, "kappa", 2.0))):
+        logging.warning(
+            f"Offline surprise calibration stats for mode={desired_mode!r} not found "
+            f"and lazy validation calibration unavailable; using defaults "
+            f"mu_u2={solver.mu_u2}, sigma_u2={solver.sigma_u2}."
+        )
 
 
-def build_solver(cfg: DictConfig, model):
+def build_solver(cfg: DictConfig, model, results_dir: Path | None = None):
     if _is_hierarchical_solver(cfg):
         solver = build_hierarchical_solver(cfg, model)
-        _attach_surprise_calibration(cfg, model, solver)
+        _attach_surprise_calibration(cfg, model, solver, results_dir=results_dir)
         return solver
     return hydra.utils.instantiate(cfg.solver, model=model)
 
@@ -328,6 +371,7 @@ def _build_policy(
     process: dict,
     transform: dict,
     model=None,
+    results_dir: Path | None = None,
 ):
     if model is None and cfg.get("policy", "random") == "random":
         return swm.policy.RandomPolicy()
@@ -336,7 +380,7 @@ def _build_policy(
     if _is_hierarchical_solver(cfg):
         _drop_levels_above_model(cfg, model.num_levels)
     policy_config = _build_policy_plan_config(cfg)
-    solver = build_solver(cfg, model)
+    solver = build_solver(cfg, model, results_dir=results_dir)
 
     return swm.policy.WorldModelPolicy(
         solver=solver,
@@ -487,7 +531,7 @@ def _run_chunked_eval(
             continue
         end = min(start + chunk_size, n)
         if policy is None:
-            policy = _build_policy(cfg, process, transform, model=model)
+            policy = _build_policy(cfg, process, transform, model=model, results_dir=results_dir)
             solver = getattr(policy, "solver", None)
             gens = [
                 (s.torch_gen, s.torch_gen.initial_seed())
@@ -627,7 +671,7 @@ def run_planning_eval(
     world = swm.World(**world_cfg, image_shape=image_shape)
 
     try:
-        policy = _build_policy(cfg, process, transform, model=model)
+        policy = _build_policy(cfg, process, transform, model=model, results_dir=resolved_results_dir)
         world.set_policy(policy)
 
         start_time = time.time()

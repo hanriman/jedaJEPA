@@ -10,7 +10,8 @@
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Grounded implementation reference: exact module/symbol map, tensor shapes, masked DDP `SIGReg`, slow-space surprise, and elastic planner flow. |
 | [KAGGLE_PUSHT5K.md](KAGGLE_PUSHT5K.md) | End-to-end guide to running `Hanifanrn/pusht-5k` experiments on Kaggle `T4 x2` (and Colab `L4`/`A100` / Linux clusters). |
 | [EXPERIMENTS.md](EXPERIMENTS.md) | Unconfounded ablation matrix (Arms `1a–6`), exact Hydra CLI commands, offline Latent X-Ray (`scripts/probe_latents.py`), and result tracking tables. |
-| [DEVELOPMENT.md](DEVELOPMENT.md) | Local `uv` workflow, automated test suite (32 tests including 2-rank `gloo` DDP), linting, and upstream git hygiene. |
+| [AUDIT_FIXES.md](AUDIT_FIXES.md) | Technical audit findings and remediation log (planner subgoal cost, Level-2 surprise EMA, calibration lookup, validation `eta`, TFLOPs, FP16 guards). |
+| [DEVELOPMENT.md](DEVELOPMENT.md) | Local `uv` workflow, automated test suite (35 tests including 2-rank `gloo` DDP), linting, and upstream git hygiene. |
 | [RESULTS.md](RESULTS.md) | Upstream published H-JEPA baseline numbers for reference. |
 | [SLURM.md](SLURM.md) | Upstream SLURM cluster launch notes. |
 
@@ -20,6 +21,6 @@
 - **Phase 1 (Variable-Length Episode Loader & Masked Training / Arm 1b):** Complete & verified (`tests/test_phase1_varloader.py`).
 - **Phase 2 ($\Delta t$-Conditioned World Model & Slow-Space Surprise Sampler):** Complete & verified (`tests/test_phase2_jedajepa.py`).
 - **Phase 3 (Elastic $M=8$ Planner & Surprise-Triggered Async Replanning):** Complete & verified (`tests/test_phase3_planner.py`).
-- **Phase 4 (Diagnostics, Experimental-Validity Audit & Kaggle `pusht-5k` Tooling):** `scripts/probe_latents.py`, `scripts/run_kaggle_pusht5k.py`, and the 7-cell timed `notebooks/kaggle_pusht5k_jedajepa.ipynb` (separate test/training cells, per-cell/total timing, final `.zip` export) are complete & verified (`32/32` tests passing, including `BatchNorm1d` valid-frame/transition masking, Arm 1b DDP ring buffers, mode-isolated surprise calibration, and sweep directory isolation).
+- **Phase 4 (Diagnostics, Experimental-Validity Audit & Kaggle `pusht-5k` Tooling):** `scripts/probe_latents.py`, `scripts/run_kaggle_pusht5k.py`, and the 7-cell timed `notebooks/kaggle_pusht5k_jedajepa.ipynb` (separate test/training cells, per-cell/total timing, final `.zip` export) are complete & verified (`35/35` tests passing, including `BatchNorm1d` valid-frame/transition masking, Arm 1b DDP ring buffers, mode-isolated surprise calibration, and sweep directory isolation).
   - *Next milestones:* Run Push-T `pusht-5k` GPU validation (`Arm 3` vs. `Arm 1b` + `KAPPA_SWEEP`), then add FourRoom/Cube/AntMaze configs and the FourRoom distractor false-trigger diagnostic for Gates 1–4.
 - **Phase 5 (Optional Level-1 Dynamic Downshifting):** Deferred until Gate 3 clears on GPU, per specification.

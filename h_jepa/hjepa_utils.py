@@ -135,7 +135,11 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         else getattr(self, "global_step", None)
     )
     if getattr(self.model, "elastic_enabled", False):
-        output = self.model.encode_hierarchical(batch, global_step=global_step)
+        output = self.model.encode_hierarchical(
+            batch,
+            global_step=global_step,
+            eta_override=None if stage == "fit" else 0.0,
+        )
     else:
         output = self.model.encode_hierarchical(batch)
     log_erank = _should_log_erank(self, stage)

@@ -264,6 +264,17 @@ class PlanningEvalCallback(Callback):
         overrides = self.eval_cfg.get("overrides", None)
         if overrides is not None:
             cfg = OmegaConf.merge(cfg, overrides)
+        if getattr(pl_module.model, "elastic_enabled", False) and "elastic_plan" in cfg:
+            has_mode_override = (
+                overrides is not None
+                and "elastic_plan" in overrides
+                and "surprise_mode" in overrides.elastic_plan
+            )
+            if not has_mode_override:
+                model_mode = str(
+                    getattr(pl_module.model, "elastic_cfg", {}).get("surprise_mode", "slow")
+                )
+                cfg.elastic_plan.surprise_mode = model_mode
         self._set_planning_seed(cfg, self.seed)
 
         module_states = [

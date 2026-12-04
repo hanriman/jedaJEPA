@@ -280,7 +280,8 @@ def run(cfg):
     val_cfg = _sanitize_loader_kwargs(train_loader_cfg, is_val=True)
     val_cfg["shuffle"] = True
     val_cfg["drop_last"] = False
-    val = DataLoader(val_dataset, **val_cfg)
+    val_gen = torch.Generator().manual_seed(int(cfg.seed))
+    val = DataLoader(val_dataset, **val_cfg, generator=val_gen)
 
     ##############################
     ##       model / optim      ##
