@@ -441,9 +441,13 @@ def test_arm1b_sparse_kept_frame_encoding_reduces_vit_calls_and_matches_dense():
     mod_sparse = SimpleNamespace(model=m_sparse, log_dict=lambda *a, **kw: None, **losses_sparse)
     mod_dense = SimpleNamespace(model=m_dense, log_dict=lambda *a, **kw: None, **losses_dense)
     torch.manual_seed(1234)
-    l_sparse = hjepa_forward(mod_sparse, batch, "fit", cfg, normalize_batch=lambda b: None)["loss"]
+    l_sparse = hjepa_forward(
+        mod_sparse, batch, "fit", cfg, normalize_batch=lambda b: None, sparse_level1_encode=True
+    )["loss"]
     torch.manual_seed(1234)
-    l_dense = hjepa_forward(mod_dense, batch, "fit", cfg, normalize_batch=lambda b: None)["loss"]
+    l_dense = hjepa_forward(
+        mod_dense, batch, "fit", cfg, normalize_batch=lambda b: None, sparse_level1_encode=False
+    )["loss"]
     assert abs(float((l_sparse - l_dense).item())) < 1e-5
 
     l_sparse.backward()

@@ -186,6 +186,7 @@ def test_kaggle_notebook_valid_json_and_python_syntax():
     cell2_src = "".join(code_cells[1]["source"])
     assert "NOTEBOOK_START_DT" in cell1_src
     assert "[NOTEBOOK START]" in cell1_src
+    assert "def run_streaming(" in cell1_src
     assert "NUM_WORKERS = 2" in cell2_src
     assert "DATASET =" in cell2_src
     assert "USE_OFFICIAL_ARM1A =" in cell2_src
@@ -194,8 +195,10 @@ def test_kaggle_notebook_valid_json_and_python_syntax():
     # Cell 5 is the separate test/smoke cell; Cell 6 is the separate full training/eval cell.
     cell5_src = "".join(code_cells[4]["source"])
     cell6_src = "".join(code_cells[5]["source"])
+    assert "run_streaming(" in cell5_src
     assert "--smoke-test" in cell5_src
     assert "--dataset" in cell5_src
+    assert "run_streaming(" in cell6_src
     assert "RUN_FULL_TRAINING" in cell6_src
     assert "--smoke-test" not in cell6_src
     assert "--use-official-arm1a" in cell6_src
@@ -243,6 +246,7 @@ def test_colab_notebook_valid_json_and_python_syntax():
     assert "FRACTION_TRAIN_TIMES = {}" in cell1_src
     assert "from google.colab import drive" in cell1_src
     assert "[NOTEBOOK START]" in cell1_src
+    assert "def run_streaming(" in cell1_src
 
     cell2_src = "".join(code_cells[1]["source"])
     assert "Document/research/data" in cell2_src
@@ -254,9 +258,11 @@ def test_colab_notebook_valid_json_and_python_syntax():
 
     cell5_src = "".join(code_cells[4]["source"])
     cell6_src = "".join(code_cells[5]["source"])
+    assert "run_streaming(" in cell5_src
     assert "--smoke-test" in cell5_src
     assert "--dataset" in cell5_src
     assert "--devices" in cell5_src and "1" in cell5_src
+    assert "run_streaming(" in cell6_src
     assert "RUN_FULL_TRAINING" in cell6_src
     assert "--smoke-test" not in cell6_src
     assert "--data-cache-dir" in cell6_src

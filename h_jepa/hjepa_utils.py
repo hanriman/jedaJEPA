@@ -124,7 +124,15 @@ def _pred_component(pred, output, level, component):
     return pred.narrow(dim, pixel_size, pred.size(dim) - pixel_size)
 
 
-def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
+def hjepa_forward(
+    self,
+    batch,
+    stage,
+    cfg,
+    *,
+    normalize_batch,
+    sparse_level1_encode: bool = True,
+):
     """Encode HJEPA inputs, predict next states, and compute per-level losses."""
     normalize_batch(batch)
 
@@ -137,11 +145,15 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     if getattr(self.model, "elastic_enabled", False):
         output = self.model.encode_hierarchical(
             batch,
+            sparse_level1_encode=sparse_level1_encode,
             global_step=global_step,
             eta_override=None if stage == "fit" else 0.0,
         )
     else:
-        output = self.model.encode_hierarchical(batch)
+        output = self.model.encode_hierarchical(
+            batch,
+            sparse_level1_encode=sparse_level1_encode,
+        )
     log_erank = _should_log_erank(self, stage)
     allow_fp16_nonfinite = _is_fp16_mixed_fit(self, stage, cfg)
     has_nonfinite = False

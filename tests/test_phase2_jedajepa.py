@@ -400,15 +400,20 @@ def test_two_pass_sparse_grad_vit_parity_and_eta_zero_surprise_skip():
 
     # Exact mathematical & gradient parity under eval() BN with matched RNG state.
     m_sparse.get_level(1).encoder.encode_info = orig_enc
+    m_dense.load_state_dict(m_sparse.state_dict())
     m_sparse.eval()
     m_dense.eval()
     mod_sparse = SimpleNamespace(model=m_sparse, global_step=100, log_dict=lambda *a, **kw: None, **losses_sparse)
     mod_dense = SimpleNamespace(model=m_dense, global_step=100, log_dict=lambda *a, **kw: None, **losses_dense)
 
     torch.manual_seed(777)
-    l_sparse = hjepa_forward(mod_sparse, batch, "fit", cfg, normalize_batch=lambda b: None)["loss"]
+    l_sparse = hjepa_forward(
+        mod_sparse, batch, "fit", cfg, normalize_batch=lambda b: None, sparse_level1_encode=True
+    )["loss"]
     torch.manual_seed(777)
-    l_dense = hjepa_forward(mod_dense, batch, "fit", cfg, normalize_batch=lambda b: None)["loss"]
+    l_dense = hjepa_forward(
+        mod_dense, batch, "fit", cfg, normalize_batch=lambda b: None, sparse_level1_encode=False
+    )["loss"]
     assert abs(float((l_sparse - l_dense).item())) < 1e-5
 
     l_sparse.backward()
