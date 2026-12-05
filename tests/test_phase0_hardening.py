@@ -272,6 +272,9 @@ def test_hdf5_fork_safety_and_per_frame_reads(tmp_path: Path):
     # Handle must be closed after __init__ / merge_col for fork safety.
     assert ds.h5_file is None
     assert ds._h5_pid is None
+    assert isinstance(ds.clip_indices, np.ndarray)
+    assert ds.clip_indices.dtype == np.int32
+    assert ds.clip_indices.ndim == 2 and ds.clip_indices.shape[1] == 2
 
     sample = ds[0]
     assert ds.h5_file is not None
@@ -338,6 +341,29 @@ def test_ar_predictor_pos_embedding_and_runtime_helpers():
     )
     assert zero_worker_cfg["persistent_workers"] is False
     assert "prefetch_factor" not in zero_worker_cfg
+
+    base_train = {
+        "batch_size": 128,
+        "num_workers": 4,
+        "persistent_workers": True,
+        "prefetch_factor": 8,
+        "pin_memory": True,
+    }
+    low_ram = _sanitize_loader_kwargs(base_train, is_val=False, host_ram_gb=12.7)
+    assert low_ram["num_workers"] == 2
+    assert low_ram["prefetch_factor"] == 2
+    assert low_ram["pin_memory"] is False
+    assert low_ram["persistent_workers"] is False
+
+    mid_ram = _sanitize_loader_kwargs(base_train, is_val=False, host_ram_gb=30.0)
+    assert mid_ram["num_workers"] == 4
+    assert mid_ram["prefetch_factor"] == 2
+    assert mid_ram["pin_memory"] is True
+
+    high_ram = _sanitize_loader_kwargs(base_train, is_val=False, host_ram_gb=128.0)
+    assert high_ram["num_workers"] == 4
+    assert high_ram["prefetch_factor"] == 8
+    assert high_ram["pin_memory"] is True
 
 
 def test_baseline_smoke_forward_and_fp16_nan_guard():

@@ -51,12 +51,16 @@ def build_hdf5_dataset(dataset_cfg, cache_dir=None):
         episodes = _select_episodes_for_transition_budget(
             dataset, int(total_transitions), np.random.default_rng(subset_seed)
         )
-        selected = set(episodes.tolist())
-        dataset.clip_indices = [
-            (episode, start)
-            for episode, start in dataset.clip_indices
-            if episode in selected
-        ]
+        if isinstance(dataset.clip_indices, np.ndarray):
+            mask = np.isin(dataset.clip_indices[:, 0], episodes)
+            dataset.clip_indices = dataset.clip_indices[mask]
+        else:
+            selected = set(episodes.tolist())
+            dataset.clip_indices = [
+                (episode, start)
+                for episode, start in dataset.clip_indices
+                if episode in selected
+            ]
     return dataset
 
 

@@ -93,17 +93,67 @@ def _resolve_device_count(devices, accelerator: str) -> int:
         return 1
 
 
-def _sanitize_loader_kwargs(loader_cfg: dict, *, is_val: bool = False) -> dict:
+def _detect_host_ram_gb() -> float | None:
+    """Return physical host RAM in GiB on POSIX systems, or None if unavailable."""
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+        if page_size > 0 and phys_pages > 0:
+            return (page_size * phys_pages) / (1024.0 ** 3)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def _sanitize_loader_kwargs(
+    loader_cfg: dict,
+    *,
+    is_val: bool = False,
+    host_ram_gb: float | None = None,
+) -> dict:
+    """Sanitize DataLoader kwargs, bounding worker/prefetch RAM on low-memory runtimes."""
     cfg = dict(loader_cfg)
     cfg.pop("global_batch_size", None)
     num_workers = int(cfg.get("num_workers", 0))
     if num_workers <= 0:
         cfg["persistent_workers"] = False
         cfg.pop("prefetch_factor", None)
-    elif is_val:
+        return cfg
+
+    ram_gb = _detect_host_ram_gb() if host_ram_gb is None else float(host_ram_gb)
+    if is_val:
         cfg["persistent_workers"] = False
         if "prefetch_factor" in cfg and cfg["prefetch_factor"] is not None:
             cfg["prefetch_factor"] = min(2, int(cfg["prefetch_factor"]))
+        if ram_gb is not None and ram_gb < 16.0:
+            cfg["num_workers"] = min(2, num_workers)
+            cfg["pin_memory"] = False
+        return cfg
+
+    if ram_gb is not None:
+        if ram_gb < 16.0:
+            orig_workers = num_workers
+            orig_prefetch = cfg.get("prefetch_factor")
+            cfg["num_workers"] = min(2, num_workers)
+            if "prefetch_factor" in cfg and cfg["prefetch_factor"] is not None:
+                cfg["prefetch_factor"] = min(2, int(cfg["prefetch_factor"]))
+            cfg["pin_memory"] = False
+            cfg["persistent_workers"] = False
+            logging.warning(
+                f"Low host RAM detected ({ram_gb:.1f} GiB < 16 GiB): capping train DataLoader "
+                f"(num_workers {orig_workers}->{cfg['num_workers']}, "
+                f"prefetch_factor {orig_prefetch}->{cfg.get('prefetch_factor')}, "
+                "pin_memory=False, persistent_workers=False)."
+            )
+        elif ram_gb < 64.0 and "prefetch_factor" in cfg and cfg["prefetch_factor"] is not None:
+            orig_prefetch = int(cfg["prefetch_factor"])
+            capped_prefetch = min(2, orig_prefetch)
+            if capped_prefetch != orig_prefetch:
+                cfg["prefetch_factor"] = capped_prefetch
+                logging.info(
+                    f"Host RAM {ram_gb:.1f} GiB (< 64 GiB): capping train DataLoader "
+                    f"prefetch_factor {orig_prefetch}->{capped_prefetch}."
+                )
     return cfg
 
 

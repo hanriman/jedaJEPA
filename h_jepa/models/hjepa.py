@@ -265,18 +265,32 @@ class HJEPA(nn.Module):
 								val.new_zeros(B, seq_len, *val.shape[1:]) + val.sum() * 0.0
 							)
 					else:
-						packed_info = {key: ref[vm].unsqueeze(0)}
-						if "proprio" in info:
-							packed_info["proprio"] = info["proprio"][vm].unsqueeze(0)
-						if n_valid == 1 and jepa1.encoder.training:
-							was_training = jepa1.encoder.training
-							jepa1.encoder.eval()
-							try:
-								enc_out = jepa1.encoder.encode_info(packed_info, key=key, allow_cls_token=True)
-							finally:
-								jepa1.encoder.train(was_training)
+						packed_px = ref[vm]
+						packed_pr = info["proprio"][vm] if "proprio" in info else None
+						if eval_mode and not torch.is_grad_enabled() and n_valid > 256:
+							chunk_size = 256
+							chunks_out: dict[str, list[torch.Tensor]] = {}
+							for c_start in range(0, n_valid, chunk_size):
+								chunk_info = {key: packed_px[c_start : c_start + chunk_size].unsqueeze(0)}
+								if packed_pr is not None:
+									chunk_info["proprio"] = packed_pr[c_start : c_start + chunk_size].unsqueeze(0)
+								c_out = jepa1.encoder.encode_info(chunk_info, key=key, allow_cls_token=True)
+								for output_name, c_val in c_out.items():
+									chunks_out.setdefault(output_name, []).append(c_val)
+							enc_out = {output_name: torch.cat(vs, dim=0) for output_name, vs in chunks_out.items()}
 						else:
-							enc_out = jepa1.encoder.encode_info(packed_info, key=key, allow_cls_token=True)
+							packed_info = {key: packed_px.unsqueeze(0)}
+							if packed_pr is not None:
+								packed_info["proprio"] = packed_pr.unsqueeze(0)
+							if n_valid == 1 and jepa1.encoder.training:
+								was_training = jepa1.encoder.training
+								jepa1.encoder.eval()
+								try:
+									enc_out = jepa1.encoder.encode_info(packed_info, key=key, allow_cls_token=True)
+								finally:
+									jepa1.encoder.train(was_training)
+							else:
+								enc_out = jepa1.encoder.encode_info(packed_info, key=key, allow_cls_token=True)
 						for output_name in ("embed", "pixel_embed", "proprio_embed"):
 							val = enc_out.get(output_name)
 							if val is None:

@@ -67,20 +67,21 @@ class HDF5Dataset:
             # Minimum env steps needed to extract `min_valid_frames` Level-1 frames at stride `fs`.
             # Example: min_valid_frames=4, frameskip=5 -> offsets 0, 5, 10, 15 -> 16 env steps.
             self.min_episode_span = (self.min_valid_frames - 1) * fs + 1
-            self.clip_indices = [
-                (ep, start)
-                for ep, length in enumerate(self.lengths)
-                if int(length) >= self.min_episode_span
-                for start in range(int(length) - self.min_episode_span + 1)
-            ]
         else:
             self.min_episode_span = int(self.last_level['span'])
-            self.clip_indices = [
-                (ep, start)
-                for ep, length in enumerate(self.lengths)
-                if length >= self.last_level['span']
-                for start in range(length - self.last_level['span'] + 1)
-            ]
+
+        counts = np.maximum(
+            0, np.asarray(self.lengths, dtype=np.int64) - int(self.min_episode_span) + 1
+        )
+        total_clips = int(counts.sum())
+        if total_clips == 0:
+            self.clip_indices = np.empty((0, 2), dtype=np.int32)
+        else:
+            ep_ids = np.repeat(np.arange(len(counts), dtype=np.int32), counts)
+            starts = np.arange(total_clips, dtype=np.int64) - np.repeat(
+                np.cumsum(counts) - counts, counts
+            )
+            self.clip_indices = np.stack([ep_ids, starts.astype(np.int32)], axis=1)
 
         self.transform = None
 
@@ -201,7 +202,7 @@ class HDF5Dataset:
 
     def __getitem__(self, idx: int) -> dict:
         ep_idx, start = self.clip_indices[idx]
-        return self._load_slice_with_levels(ep_idx, start)
+        return self._load_slice_with_levels(int(ep_idx), int(start))
 
     def load_chunk(
         self, episodes_idx: np.ndarray, start: np.ndarray, end: np.ndarray
@@ -224,7 +225,7 @@ class HDF5Dataset:
             self._h5_pid = None
         if self.h5_file is None:
             self.h5_file = h5py.File(
-                self.h5_path, 'r', swmr=True, rdcc_nbytes=256 * 1024 * 1024
+                self.h5_path, 'r', swmr=True, rdcc_nbytes=32 * 1024 * 1024
             )
             self._h5_pid = pid
 
