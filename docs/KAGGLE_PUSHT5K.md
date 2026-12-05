@@ -1,25 +1,28 @@
-# Running JedaJEPA on Kaggle (`T4 x2`) with `Hanifanrn/pusht-5k`
+# Running JedaJEPA on Google Colab (`L4` / `A100`) & Kaggle (`T4 x2`)
 
-This guide covers running fast, reproducible Push-T **5k subset** (`Hanifanrn/pusht-5k`) experiments on **Kaggle `T4 x2`**, as well as moving seamlessly to **Google Colab (`L4`/`A100`)** or **Linux/SLURM** clusters with the exact same codebase.
+This guide covers running reproducible Push-T experiments on **Google Colab (`L4`/`A100`)** and **Kaggle (`T4 x2`)** using either the **official full Push-T benchmark (`quentinll/lewm-pusht`)** or the **5k subset (`Hanifanrn/pusht-5k`)**, with zero `HF_TOKEN` required.
 
-> **Dataset Transparency:** `Hanifanrn/pusht-5k` is an episode-sampled 5,000-episode subset of Push-T (`pusht_expert_train.h5` = 9.1 GiB, `pusht_expert_val.h5` = 15.5 MiB, with `block_ori` included). All Kaggle runs are automatically labeled `pusht5k_*` so subset prototypes are never confused with full-dataset runs.
+> **Official H-JEPA Arm `1a` Reuse:** When evaluating on the full Push-T benchmark (`DATASET = "pusht_full"`), you **do not need to retrain Arm `1a` (Baseline H-JEPA)**. Set `ARM = "1a"`, `DATASET = "pusht_full"`, and `USE_OFFICIAL_ARM1A = True` (or `--use-official-arm1a`) to download the official pretrained checkpoint + `normalizer.pt` directly from `jepa-world-models/h-jepa` and run 50-task planning eval + Latent X-Ray for free on Kaggle `T4 x2`.
+>
+> **Step-Matched Full Push-T Runs:** Because `variable_length=true` recovers short episodes and samples clips closer to episode boundaries, ~4 epochs of Arm `1b`/`3` on full Push-T matches the optimizer-step budget of 9-epoch official Arm `1a` (or use `--max-steps` for exact step matching).
 
 ---
 
-## Quick Start (Kaggle Notebook)
+## Quick Start (Colab `L4`/`A100` & Kaggle `T4 x2`)
 
-1. Create a new Kaggle Notebook and select **`GPU T4 x2`** under Accelerator, with **Internet ON**.
-2. Open **Add-ons → Secrets** and add your HuggingFace token as `HF_TOKEN` (and optionally `WANDB_API_KEY` if you later enable `USE_WANDB = True`).
-3. Upload or open [`notebooks/kaggle_pusht5k_jedajepa.ipynb`](../notebooks/kaggle_pusht5k_jedajepa.ipynb).
-4. **Step 1 — Test & Smoke Gate (Cell 4):** Keep the default Cell 1 settings (`RUN_PYTEST_GATE = True`, `RUN_SMOKE_TEST = True`, `RUN_FULL_TRAINING = False`, `ARM = "3"`, `LEVELS = 3`) and run all cells. Cell 4 runs:
-   - Full `pytest` suite (including 2-rank `gloo` DDP tests) **before** downloading the 9.1 GiB training file.
-   - SHA-256 verified download of `Hanifanrn/pusht-5k` to `/tmp/hjepa_data` (`HJEPA_HOME`) + Push-T 50-task eval trajectories.
-   - 100-step 2-GPU DDP smoke training (`64/GPU` = `128` global batch, `16-mixed`, auto ViT gradient checkpointing), 2-task sharded planning eval, and offline Latent X-Ray (`scripts/probe_latents.py`).
-5. **Step 2 — Actual Full Training Runs (Cell 5):** Switch `RUN_SMOKE_TEST = False` and `RUN_FULL_TRAINING = True` in Cell 1, and run:
-   - **Arm `"3"` (`JedaJEPA Full`, $L=3$, `MAX_EPOCHS=5`)**
-   - **Arm `"1b"` (`Fixed Stride + VarLoader Control`, $L=3$, `MAX_EPOCHS=5`)**
-   - Optionally compare **Arm `"1a"` (Baseline H-JEPA)** and **Arm `"2"` (Uniform JedaJEPA)**, or bump `MAX_EPOCHS = 9` for full upstream Push-T epochs.
-6. **Step 3 — Results, Clean Zip & Timing Summary (Cells 6–7):** Every cell logs start/end wall-clock timestamps and elapsed duration; Cell 6 inspects `eval_*/metrics.yaml` + `latent_xray.json` (and optional `KAPPA_SWEEP`), and Cell 7 packages all clean outputs into `/kaggle/working/*_final.zip` followed by the full per-cell and total notebook timing breakdown.
+### Google Colab (`L4` / `A100`) — Recommended for Full Push-T Training (`Arm 1b`, `Arm 3`, …)
+1. Open [`notebooks/colab/colab_pusht5k_jedajepa.ipynb`](../notebooks/colab/colab_pusht5k_jedajepa.ipynb) in Colab and select an **`L4`** or **`A100`** GPU runtime (`Cell 2` holds all editable settings: `DATASET = "pusht_full"`, `MAX_EPOCHS = 4`, etc.).
+2. **Drive layout (no `HF_TOKEN` needed):**
+   - `MyDrive/Document/research/data`: optional dataset cache; if `.h5` / `.zst` / `goal_offset_75_val.pt` are present, they are staged onto fast local SSD `/content/hjepa_data/{DATASET}/` via `--data-cache-dir` (never streamed directly over Drive FUSE). Otherwise, public HuggingFace datasets download anonymously directly to `/content/hjepa_data/{DATASET}/`.
+   - `MyDrive/Document/research/jedaJEPA`: stores persistent `ckpts/` (symlinked from `/content/hjepa_data/{DATASET}/ckpts`) and clean `.zip` exports (`exports/`).
+3. Run Cells 1–5 (`RUN_SMOKE_TEST = True` in Cell 2) to validate `pytest` + 100-step `bf16-mixed` throughput, then flip `RUN_SMOKE_TEST = False` and `RUN_FULL_TRAINING = True` in Cell 2.
+
+### Kaggle (`T4 x2`) — Recommended for 2-GPU DDP Smoke Checks, Official Arm `1a` Eval & Kappa Sweeps
+1. Create a new Kaggle Notebook and select **`GPU T4 x2`** under Accelerator, with **Internet ON** (no `HF_TOKEN` secret needed for public datasets or official checkpoints; optionally add `WANDB_API_KEY` only if `USE_WANDB = True`).
+2. Upload or open [`notebooks/kaggle/kaggle_pusht5k_jedajepa.ipynb`](../notebooks/kaggle/kaggle_pusht5k_jedajepa.ipynb) (`NUM_WORKERS = 2` per rank = 4 total on Kaggle's 4-vCPU container; all editable config lives in Cell 2).
+3. **Evaluate Official Arm `1a` (Zero Retraining):** In Cell 2, set `DATASET = "pusht_full"`, `ARM = "1a"`, `USE_OFFICIAL_ARM1A = True`, `RUN_SMOKE_TEST = False`, `RUN_FULL_TRAINING = True` to download and evaluate the official H-JEPA checkpoint (~17 min for 50 tasks on `T4 x2`).
+4. **Or Run 2-GPU Smoke / Kappa Sweep:** Keep `DATASET = "pusht5k"` with `RUN_SMOKE_TEST = True` in Cell 2 for 2-GPU DDP checks, or attach a trained Colab/Kaggle checkpoint under `/kaggle/input/**` with `SKIP_TRAINING = True` + `KAPPA_SWEEP`.
+5. **Results, Clean Zip & Timing Summary (Cells 7–8):** Cell 7 inspects `eval_*/metrics.yaml` + `latent_xray.json` (and optional `KAPPA_SWEEP`), and Cell 8 packages all clean outputs into `/kaggle/working/*_final.zip` followed by the full per-cell and total notebook timing breakdown.
 
 ---
 
@@ -28,40 +31,45 @@ This guide covers running fast, reproducible Push-T **5k subset** (`Hanifanrn/pu
 The notebook delegates all orchestration to [`scripts/run_kaggle_pusht5k.py`](../scripts/run_kaggle_pusht5k.py), which you can also invoke directly from any shell:
 
 ```bash
-# Smoke test (~10-15 min on T4 x2 at L=3, Arm 3)
+# Smoke test (~5-10 min on T4 x2 at L=3, Arm 3 on pusht5k)
 .venv/bin/python scripts/run_kaggle_pusht5k.py \
-  --arm 3 --levels 3 --seed 42 --smoke-test \
-  --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts \
+  --dataset pusht5k --arm 3 --levels 3 --seed 42 --smoke-test \
+  --hjepa-home /tmp/hjepa_data/pusht5k --ckpts-dir /kaggle/working/ckpts \
   --pcie-container
 
-# 5-epoch prototype run on T4 x2 (L=3, Arm 3)
+# Evaluate official pretrained H-JEPA Arm 1a checkpoint (zero retraining, val_only download)
 .venv/bin/python scripts/run_kaggle_pusht5k.py \
-  --arm 3 --levels 3 --seed 42 --max-epochs 5 --num-eval 50 \
-  --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts \
-  --pcie-container
+  --dataset pusht_full --arm 1a --levels 3 --seed 42 --use-official-arm1a \
+  --hjepa-home /tmp/hjepa_data/pusht_full --ckpts-dir /kaggle/working/ckpts
+
+# Train Arm 3 on official full Push-T (Colab 1x L4/A100, step-matched ~4 epochs)
+.venv/bin/python scripts/run_kaggle_pusht5k.py \
+  --dataset pusht_full --arm 3 --levels 3 --seed 42 --max-epochs 4 --devices 1 \
+  --hjepa-home /content/hjepa_data/pusht_full \
+  --ckpts-dir /content/drive/MyDrive/Document/research/jedaJEPA/ckpts
 
 # Eval-only / kappa sweep on an existing checkpoint (writes to distinct eval_*_k_1.5/ dir)
 .venv/bin/python scripts/run_kaggle_pusht5k.py \
-  --arm 3 --levels 3 --seed 42 --skip-training --skip-tests \
-  --resume-ckpt /kaggle/input/my-run/pusht5k_arm3_l3_ep5_object.ckpt \
+  --dataset pusht_full --arm 3 --levels 3 --seed 42 --skip-training --skip-tests \
+  --resume-ckpt /kaggle/input/my-run/pusht_full_arm3_l3_ep4_object.ckpt \
   --kappa 1.5 --num-eval 50 \
-  --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts
+  --hjepa-home /tmp/hjepa_data/pusht_full --ckpts-dir /kaggle/working/ckpts
 
 # Matched closed-loop frequency control: evaluate Arm 1b at receding_horizon=1 (writes eval_pusht_l3_rh1/)
 .venv/bin/python scripts/run_kaggle_pusht5k.py \
-  --arm 1b --levels 3 --seed 42 --skip-training --skip-tests \
-  --resume-ckpt /kaggle/input/my-run/pusht5k_arm1b_l3_ep5_object.ckpt \
+  --dataset pusht_full --arm 1b --levels 3 --seed 42 --skip-training --skip-tests \
+  --resume-ckpt /kaggle/input/my-run/pusht_full_arm1b_l3_ep4_object.ckpt \
   --receding-horizon 1 --num-eval 50 \
-  --hjepa-home /tmp/hjepa_data --ckpts-dir /kaggle/working/ckpts
+  --hjepa-home /tmp/hjepa_data/pusht_full --ckpts-dir /kaggle/working/ckpts
 ```
 
 > **Sweep Directory Isolation:** Passing `--kappa`, `--receding-horizon`, or `--eval-tag` automatically suffixes the evaluation output directory (e.g., `eval_pusht_jedajepa_l3_k_neginf`, `eval_pusht_jedajepa_l3_k_1.5`, `eval_pusht_l3_rh1`), so resumable chunked evaluation never skips tasks using cached chunks from a different setting.
 
 ### Optional Checkpoint Backup & Logging
 
-- **Local by default:** Checkpoints and logs save to `/kaggle/working/ckpts/pusht5k/<model>/seed<seed>/` (symlinked from `$HJEPA_HOME/ckpts`), plus a clean `.zip` archive excluding `*_epoch_*_object.ckpt`, `*/checkpoints/last.ckpt`, and `*/lightning_resume/*`. Cell 7 also exports `/kaggle/working/<model>_seed<seed>_final.zip` (including any `KAPPA_SWEEP` evaluation directories).
-- **HuggingFace Hub backup:** Set `PUSH_CKPT_TO_HF = True` (or `--push-hf-repo Hanifanrn/jedajepa-pusht5k-ckpts`) to upload final checkpoints, normalizers, `surprise_stats.json`, eval metrics, and `latent_xray.json`.
-- **Weights & Biases:** Disabled (`WANDB_MODE=disabled`) by default; set `USE_WANDB = True` (or `--use-wandb`) with `WANDB_API_KEY` in Kaggle Secrets to enable.
+- **Local / Drive persistence:** Kaggle checkpoints and logs save to `/kaggle/working/ckpts/pusht5k/<model>/seed<seed>/` (symlinked from `$HJEPA_HOME/ckpts`), plus a clean `.zip` archive excluding `*_epoch_*_object.ckpt`, `*/checkpoints/last.ckpt`, and `*/lightning_resume/*`. Colab saves persistently to Google Drive (`Document/research/jedaJEPA/ckpts/` and `exports/`).
+- **Optional dataset staging (`--data-cache-dir`):** Stage pre-downloaded `.h5` files from Google Drive or `/kaggle/input/...` onto fast local SSD before falling back to anonymous public HF downloads.
+- **Weights & Biases:** Disabled (`WANDB_MODE=disabled`) by default; set `USE_WANDB = True` (or `--use-wandb`) with `WANDB_API_KEY` in Secrets to enable.
 
 ### Monitoring & Runtime Budgeting (`T4 x2`)
 
@@ -77,7 +85,7 @@ The notebook delegates all orchestration to [`scripts/run_kaggle_pusht5k.py`](..
 | :--- | :--- | :--- | :--- |
 | Global Batch Size | `128` (`64 / GPU`) | `128` (`128 / GPU`) | `128` (`128 / N GPUs`) |
 | Precision (`trainer.precision=auto`) | `16-mixed` (auto) | `bf16-mixed` (auto) | `bf16-mixed` (auto) |
-| ViT Grad Checkpointing (`auto`) | Enabled (`T4 < 24 GB`) | `L4`: on at $L=3$; `A100`: off | Off on `40/80 GB` GPUs |
+| ViT Grad Checkpointing (`auto`) | Enabled (`T4 < 20 GB`) | Off on `L4 24 GB` & `A100` (sparse-grad ViT) | Off on `24+ GB` GPUs |
 | NCCL PCIe Guards (`P2P/SHM/IB=0`) | Enabled (`--pcie-container`) | Not applied (`devices=1`) | Not applied (NVLink intact) |
 | `expandable_segments:True` | Stripped automatically under DDP | N/A | Stripped automatically under DDP |
 | Eval Sharding | 2 parallel shards (`CUDA_VISIBLE_DEVICES=0,1`) | Single GPU | Configurable `+eval.num_shards` |

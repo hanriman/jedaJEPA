@@ -46,7 +46,7 @@ flowchart TD
 - `rankme_effective_rank(z, center=False)`: Uncentered RankMe effective rank (reports `erank ≈ 1.0` on constant-vector collapse), throttled during `fit` to log steps.
 
 ### 3. Elastic World Model (`h_jepa/models/`)
-- `h_jepa/models/encoders/hf_vit.py`: `create_hf_vit(..., use_mask_token=False, grad_checkpointing="auto")`; `should_enable_vit_grad_checkpointing` enables `use_reentrant=False` gradient checkpointing on `<24 GB` GPUs (T4/P100) or `<40 GB` GPUs when $T_1 \ge 25$.
+- `h_jepa/models/encoders/hf_vit.py`: `create_hf_vit(..., use_mask_token=False, grad_checkpointing="auto")`; `should_enable_vit_grad_checkpointing` enables `use_reentrant=False` gradient checkpointing on `<20 GB` GPUs (15 GB T4 / 16 GB P100), keeping it off on 24 GB `L4` and `A100` thanks to sparse-grad ViT bounding grad-tracked frames to `<= 12` per clip.
 - `h_jepa/models/encoders/seq_encoder.py`: `SequenceEncoder` accepts `delta_min`, `delta_max`, boolean `padding_mask` (`j >= delta_t`), and adds learned $\operatorname{Emb}_{\text{act}}^{(\ell)}(\Delta t_k)$ to the pooled `[CLS]` token prior to `head`.
 - `h_jepa/models/predictors/predictors.py`: `ARPredictor` adds learned $\operatorname{Emb}_{\Delta t}^{(\ell)}(\Delta t_k)$ to AdaLN conditioning $c_k^{(\ell)}$ while preserving its fixed-length `pos_embedding` (`num_frames = 3`).
 - `h_jepa/models/jepa.py`:
@@ -55,7 +55,8 @@ flowchart TD
   - Pre-allocated fixed-shape ring buffers for both elastic (`latent_action_queues`, `lens`, `ptrs` per $(\ell, \Delta t)$) and non-elastic (`latent_action_queue`, `len`, `ptr` for Arm 1a/1b) models, updated in-place on `valid_trans == True` (safe under DDP `broadcast_buffers=True`, strict checkpoint reload, and legacy upstream HF checkpoints via `_load_from_state_dict`).
   - `JEPA.rollout(..., delta_schedule=...)` and `JEPA.criterion` supporting per-candidate terminal index `schedule_len[s]`.
 - `h_jepa/models/hjepa.py`:
-  - `HJEPA._encode_level1(..., valid_mask=...)`: Packs strictly valid (`valid_state_1 == True`) frames before running ViT + `BatchNorm1d` projector and scatters back into `(B, T, D)`, preventing padded black frames from corrupting `BatchNorm1d` running stats or wasting ViT compute.
+  - `HJEPA._encode_level1(..., valid_mask=..., encode_actions=..., eval_mode=...)`: Packs strictly `valid_mask == True` frames before running ViT + `BatchNorm1d` projector and scatters back into `(B, T, D)`.
+  - Two-pass sparse-grad ViT (`encode_hierarchical` when `sparse_level1_encode=True`): Runs dense `no_grad` (`eval_mode=True`) ViT + causal surprise + segment sampling (skipped completely when `eta == 0` and outside the 100-step EMA warmup lead window), pre-draws valid-bounded crop starts, traces `needed_slots[L..1]` top-down via `scatter_add_`, and runs differentiable ViT & upper encoders strictly on the $\le 12$ unique kept frames per clip (matched with sparse kept-frame ViT on Arm `1b` for identical `BatchNorm1d` treatment).
   - `HJEPA.compute_slow_surprise`: Parameter-free slow-space surprise $u_t^{(\ell)} = \|\operatorname{sg}[E^{(\ell)}(z_t^{(\ell-1)}) - E^{(\ell)}(\hat{z}_t^{(\ell-1)})]\|_2$ (plus `surprise_mode="raw"` for Arm 5) and registered per-duration EMA buffers `surprise_ema_l{level}` for $\ell \ge 3$.
   - `HJEPA._sample_elastic_segments`: Rectangular surprise-biased segment sampler with linear warmup $\eta: 0.0 \to 0.7$ over steps `1000 -> 2500` ($\tau_{\text{surp}} = 0.5$).
   - `HJEPA._valid_bounded_crop_level_outputs`: Per-sample valid-bounded random 4-slot crop for lower levels ($\ell < L$) so `ARPredictor` stays at `history_size = 3` and T4 VRAM stays bounded.

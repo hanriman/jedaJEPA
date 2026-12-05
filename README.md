@@ -5,9 +5,9 @@
 - **Documentation Hub:** [`docs/README.md`](docs/README.md)
 - **Technical Specification:** [`docs/jedaJEPA.md`](docs/jedaJEPA.md)
 - **Architecture & Symbol Map:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- **Kaggle `T4 x2` (`Hanifanrn/pusht-5k`) Guide:** [`docs/KAGGLE_PUSHT5K.md`](docs/KAGGLE_PUSHT5K.md) & [`notebooks/kaggle_pusht5k_jedajepa.ipynb`](notebooks/kaggle_pusht5k_jedajepa.ipynb)
+- **Kaggle `T4 x2` & Colab `L4`/`A100` (`Hanifanrn/pusht-5k`) Guide:** [`docs/KAGGLE_PUSHT5K.md`](docs/KAGGLE_PUSHT5K.md), [`notebooks/kaggle/kaggle_pusht5k_jedajepa.ipynb`](notebooks/kaggle/kaggle_pusht5k_jedajepa.ipynb) & [`notebooks/colab/colab_pusht5k_jedajepa.ipynb`](notebooks/colab/colab_pusht5k_jedajepa.ipynb)
 - **Ablations & Latent X-Ray (`scripts/probe_latents.py`):** [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
-- **Local `uv` Setup & Test Suite (`35/35` tests):** [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
+- **Local `uv` Setup & Test Suite (`40/40` tests):** [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
 - **Audit Findings & Remediation Log:** [`docs/AUDIT_FIXES.md`](docs/AUDIT_FIXES.md)
 
 ---

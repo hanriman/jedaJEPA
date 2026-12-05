@@ -33,8 +33,54 @@ import h5py
 REPO_ROOT = Path(__file__).resolve().parents[1]
 H_JEPA_DIR = REPO_ROOT / "h_jepa"
 HF_PUSHT5K_REPO = "Hanifanrn/pusht-5k"
+HF_LEWM_PUSHT_REPO = "quentinll/lewm-pusht"
 HF_UPSTREAM_DATASET_REPO = "jepa-world-models/h-jepa"
+HF_UPSTREAM_MODEL_REPO = "jepa-world-models/h-jepa"
 GLOBAL_BATCH_SIZE = 128
+
+
+def resolve_run_identity(
+    *,
+    dataset: str,
+    arm: str,
+    levels: int,
+    seed: int,
+    max_epochs: int,
+    smoke_test: bool,
+    max_steps: int | None = None,
+    use_official_arm1a: bool = False,
+) -> tuple[str, str]:
+    """Return (model_name, subdir) for pusht5k, pusht_full, or official HF Arm 1a."""
+    dataset = str(dataset).strip().lower()
+    if dataset not in ("pusht5k", "pusht_full"):
+        raise ValueError(f"Unsupported dataset {dataset!r}; choose 'pusht5k' or 'pusht_full'.")
+    arm = str(arm).strip().lower()
+    levels = int(levels)
+    seed = int(seed)
+
+    if use_official_arm1a:
+        if arm != "1a":
+            raise ValueError(
+                f"--use-official-arm1a is only valid with --arm 1a (got --arm {arm!r})."
+            )
+        if dataset != "pusht_full":
+            raise ValueError(
+                "--use-official-arm1a downloads official full-Push-T H-JEPA checkpoints "
+                f"from {HF_UPSTREAM_MODEL_REPO} and requires --dataset pusht_full (got {dataset!r})."
+            )
+        model_name = f"pusht_hjepa_l{levels}"
+        subdir = f"pusht/{model_name}/seed{seed}"
+        return model_name, subdir
+
+    if smoke_test:
+        tag = "smoke"
+    elif max_steps is not None:
+        tag = f"steps{int(max_steps)}"
+    else:
+        tag = f"ep{int(max_epochs)}"
+    model_name = f"{dataset}_arm{arm}_l{levels}_{tag}"
+    subdir = f"{dataset}/{model_name}/seed{seed}"
+    return model_name, subdir
 
 
 def format_kappa_tag(kappa: float) -> str:
@@ -259,6 +305,94 @@ def ensure_pusht_block_ori(h5_path: Path, python_exe: str) -> None:
     subprocess.run([python_exe, str(script), str(h5_path)], check=True)
 
 
+def _stage_from_cache_dir(
+    dest: Path,
+    candidates: list[Path],
+    *,
+    data_cache_dir: Path | None,
+) -> bool:
+    """Copy a file from data_cache_dir onto fast local storage if present and non-empty."""
+    if data_cache_dir is None:
+        return False
+    for rel in candidates:
+        src = data_cache_dir / rel
+        if src.is_file() and src.stat().st_size > 0:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            print(f"[data] Staging cached {src} -> {dest}")
+            shutil.copy2(src, dest)
+            return True
+    return False
+
+
+def _check_or_write_dataset_marker(hjepa_home: Path, dataset: str) -> None:
+    """Prevent silently mixing pusht5k and pusht_full HDF5 files in the same directory."""
+    marker = hjepa_home / ".dataset_source"
+    train_h5 = hjepa_home / "pusht_expert_train.h5"
+    if marker.exists():
+        existing = marker.read_text().strip()
+        if existing and existing != dataset and train_h5.exists():
+            raise RuntimeError(
+                f"Directory {hjepa_home} already contains dataset={existing!r} ({train_h5}), "
+                f"refusing to mix with dataset={dataset!r}. Use a separate --hjepa-home directory."
+            )
+    marker.write_text(f"{dataset}\n")
+
+
+def _decompress_zst(zst_path: Path, out_path: Path, *, remove_source: bool = True) -> None:
+    """Decompress a .zst archive via unzstd/zstd CLI or Python zstandard."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.which("unzstd"):
+        subprocess.run(["unzstd", "-f", str(zst_path), "-o", str(out_path)], check=True)
+    elif shutil.which("zstd"):
+        subprocess.run(["zstd", "-d", "-f", str(zst_path), "-o", str(out_path)], check=True)
+    else:
+        try:
+            import zstandard as zstd
+        except ImportError as exc:
+            raise RuntimeError(
+                "unzstd/zstd CLI or the Python 'zstandard' package is required to decompress "
+                f"{zst_path.name}."
+            ) from exc
+        dctx = zstd.ZstdDecompressor()
+        with open(zst_path, "rb") as src, open(out_path, "wb") as dst:
+            dctx.copy_stream(src, dst)
+
+    if not out_path.exists() or out_path.stat().st_size == 0:
+        raise RuntimeError(f"Decompression failed to produce non-empty {out_path}")
+    if remove_source and zst_path.exists():
+        zst_path.unlink()
+
+
+def _ensure_pusht_eval_tasks(
+    *,
+    hf_token: str | None = None,
+    data_cache_dir: Path | None = None,
+) -> None:
+    """Stage or download official 50-task Push-T evaluation trajectories."""
+    from huggingface_hub import hf_hub_download
+
+    eval_traj = H_JEPA_DIR / "assets" / "eval_trajs" / "pusht" / "goal_offset_75_val.pt"
+    if eval_traj.exists() and eval_traj.stat().st_size > 0:
+        return
+    staged = _stage_from_cache_dir(
+        eval_traj,
+        [
+            Path("goal_offset_75_val.pt"),
+            Path("eval_trajs/pusht/goal_offset_75_val.pt"),
+        ],
+        data_cache_dir=data_cache_dir,
+    )
+    if not staged:
+        print(f"[data] Downloading Push-T eval tasks from {HF_UPSTREAM_DATASET_REPO}...")
+        hf_hub_download(
+            repo_id=HF_UPSTREAM_DATASET_REPO,
+            repo_type="dataset",
+            filename="eval_trajs/pusht/goal_offset_75_val.pt",
+            local_dir=str(H_JEPA_DIR / "assets"),
+            token=hf_token,
+        )
+
+
 def prepare_pusht5k_data(
     *,
     hjepa_home: Path,
@@ -266,11 +400,15 @@ def prepare_pusht5k_data(
     hf_token: str | None = None,
     val_only: bool = False,
     verify_checksums: bool = True,
+    data_cache_dir: Path | None = None,
 ) -> None:
-    """Download Hanifanrn/pusht-5k HDF5 files + official Push-T eval tasks."""
+    """Stage Hanifanrn/pusht-5k HDF5 files from optional local/Drive cache or public HF."""
     from huggingface_hub import hf_hub_download
 
     hjepa_home.mkdir(parents=True, exist_ok=True)
+    if not val_only:
+        _check_or_write_dataset_marker(hjepa_home, "pusht5k")
+    cache_dir = None if data_cache_dir is None else Path(data_cache_dir).expanduser()
     files = ["SHA256SUMS", "pusht_expert_val.h5"]
     if not val_only:
         files.append("pusht_expert_train.h5")
@@ -279,6 +417,8 @@ def prepare_pusht5k_data(
         dest = hjepa_home / fname
         if dest.exists() and dest.stat().st_size > 0:
             print(f"[data] Found existing {dest}")
+            continue
+        if _stage_from_cache_dir(dest, [Path(fname)], data_cache_dir=cache_dir):
             continue
         print(f"[data] Downloading {HF_PUSHT5K_REPO}/{fname} -> {hjepa_home}")
         hf_hub_download(
@@ -307,17 +447,102 @@ def prepare_pusht5k_data(
         if p.exists():
             ensure_pusht_block_ori(p, python_exe)
 
-    # Download official 50-task Push-T evaluation trajectories.
-    eval_traj = H_JEPA_DIR / "assets" / "eval_trajs" / "pusht" / "goal_offset_75_val.pt"
-    if not eval_traj.exists():
-        print(f"[data] Downloading Push-T eval tasks from {HF_UPSTREAM_DATASET_REPO}...")
+    _ensure_pusht_eval_tasks(hf_token=hf_token, data_cache_dir=cache_dir)
+
+
+def prepare_pusht_full_data(
+    *,
+    hjepa_home: Path,
+    python_exe: str,
+    hf_token: str | None = None,
+    val_only: bool = False,
+    data_cache_dir: Path | None = None,
+) -> None:
+    """Prepare official full Push-T data (quentinll/lewm-pusht train + jepa-world-models/h-jepa val)."""
+    from huggingface_hub import hf_hub_download
+
+    hjepa_home.mkdir(parents=True, exist_ok=True)
+    if not val_only:
+        _check_or_write_dataset_marker(hjepa_home, "pusht_full")
+    cache_dir = None if data_cache_dir is None else Path(data_cache_dir).expanduser()
+
+    val_h5 = hjepa_home / "pusht_expert_val.h5"
+    if not (val_h5.exists() and val_h5.stat().st_size > 0):
+        if not _stage_from_cache_dir(val_h5, [Path("pusht_expert_val.h5")], data_cache_dir=cache_dir):
+            print(f"[data] Downloading {HF_UPSTREAM_DATASET_REPO}/pusht_expert_val.h5 -> {hjepa_home}")
+            hf_hub_download(
+                repo_id=HF_UPSTREAM_DATASET_REPO,
+                repo_type="dataset",
+                filename="pusht_expert_val.h5",
+                local_dir=str(hjepa_home),
+                token=hf_token,
+            )
+    else:
+        print(f"[data] Found existing {val_h5}")
+    ensure_pusht_block_ori(val_h5, python_exe)
+
+    if not val_only:
+        train_h5 = hjepa_home / "pusht_expert_train.h5"
+        if train_h5.exists() and train_h5.stat().st_size > 0:
+            print(f"[data] Found existing {train_h5}")
+        elif not _stage_from_cache_dir(
+            train_h5, [Path("pusht_expert_train.h5")], data_cache_dir=cache_dir
+        ):
+            zst_path = hjepa_home / "pusht_expert_train.h5.zst"
+            if not (zst_path.exists() and zst_path.stat().st_size > 0):
+                if not _stage_from_cache_dir(
+                    zst_path, [Path("pusht_expert_train.h5.zst")], data_cache_dir=cache_dir
+                ):
+                    print(
+                        f"[data] Downloading {HF_LEWM_PUSHT_REPO}/pusht_expert_train.h5.zst -> {hjepa_home}"
+                    )
+                    hf_hub_download(
+                        repo_id=HF_LEWM_PUSHT_REPO,
+                        repo_type="dataset",
+                        filename="pusht_expert_train.h5.zst",
+                        local_dir=str(hjepa_home),
+                        token=hf_token,
+                    )
+            print(f"[data] Decompressing {zst_path.name} -> {train_h5.name}...")
+            _decompress_zst(zst_path, train_h5, remove_source=True)
+        ensure_pusht_block_ori(train_h5, python_exe)
+
+    _ensure_pusht_eval_tasks(hf_token=hf_token, data_cache_dir=cache_dir)
+
+
+def download_official_hjepa_ckpt(
+    *,
+    hjepa_home: Path,
+    levels: int,
+    seed: int,
+    hf_token: str | None = None,
+) -> Path:
+    """Download official pretrained Arm 1a checkpoint & normalizer.pt from jepa-world-models/h-jepa."""
+    from huggingface_hub import hf_hub_download
+
+    levels = int(levels)
+    seed = int(seed)
+    ckpts_root = hjepa_home / "ckpts"
+    ckpts_root.mkdir(parents=True, exist_ok=True)
+    rel_dir = f"pusht/pusht_hjepa_l{levels}/seed{seed}"
+    ckpt_rel = f"{rel_dir}/pusht_hjepa_l{levels}_object.ckpt"
+    norm_rel = f"{rel_dir}/normalizer.pt"
+
+    for rel in (ckpt_rel, norm_rel):
+        dest = ckpts_root / rel
+        if dest.exists() and dest.stat().st_size > 0:
+            print(f"[ckpt] Found existing official artifact: {dest}")
+            continue
+        print(f"[ckpt] Downloading {HF_UPSTREAM_MODEL_REPO}/{rel} -> {ckpts_root}")
         hf_hub_download(
-            repo_id=HF_UPSTREAM_DATASET_REPO,
-            repo_type="dataset",
-            filename="eval_trajs/pusht/goal_offset_75_val.pt",
-            local_dir=str(H_JEPA_DIR / "assets"),
+            repo_id=HF_UPSTREAM_MODEL_REPO,
+            repo_type="model",
+            filename=rel,
+            local_dir=str(ckpts_root),
             token=hf_token,
         )
+
+    return ckpts_root / ckpt_rel
 
 
 def _run_pipe_safe(
@@ -427,6 +652,7 @@ def build_train_command(
     smoke_test: bool,
     use_wandb: bool,
     num_workers: int,
+    max_steps: int | None = None,
 ) -> list[str]:
     cmd = [
         python_exe,
@@ -445,6 +671,8 @@ def build_train_command(
         "resume_every_n_steps=0" if smoke_test else "resume_every_n_steps=2000",
         *arm_spec["train_overrides"],
     ]
+    if max_steps is not None and not smoke_test:
+        cmd.append(f"+trainer.max_steps={int(max_steps)}")
     if actual_devices > 1:
         cmd.extend([
             f"trainer.devices={actual_devices}",
@@ -555,18 +783,35 @@ def run_sharded_eval(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="JedaJEPA Push-T 5k Experiment Launcher")
+    parser = argparse.ArgumentParser(description="JedaJEPA Push-T Experiment Launcher")
+    parser.add_argument("--dataset", default="pusht5k", choices=["pusht5k", "pusht_full"])
     parser.add_argument("--arm", default="3", choices=["1a", "1b", "2", "3", "4", "5", "6"])
     parser.add_argument("--levels", type=int, default=3, choices=[2, 3])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-epochs", type=int, default=5)
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Optional optimizer step cap (+trainer.max_steps) for step-matched comparisons",
+    )
     parser.add_argument("--num-eval", type=int, default=50)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--skip-tests", action="store_true")
     parser.add_argument("--skip-download", action="store_true")
     parser.add_argument("--skip-training", action="store_true")
+    parser.add_argument(
+        "--use-official-arm1a",
+        action="store_true",
+        help="Download & evaluate official H-JEPA Arm 1a checkpoint from jepa-world-models/h-jepa (no retraining)",
+    )
     parser.add_argument("--resume-ckpt", default=None, help="Existing *_object.ckpt when --skip-training")
     parser.add_argument("--hjepa-home", default=os.environ.get("HJEPA_HOME", "/tmp/hjepa_data"))
+    parser.add_argument(
+        "--data-cache-dir",
+        default=None,
+        help="Optional local/Drive dataset cache dir staged onto --hjepa-home before HF download",
+    )
     parser.add_argument("--ckpts-dir", default=None, help="Optional persistent ckpts dir (e.g. /kaggle/working/ckpts)")
     parser.add_argument("--devices", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=4)
@@ -615,16 +860,31 @@ def main() -> None:
         kappa=args.kappa,
         receding_horizon=args.receding_horizon,
     )
-    tag = "smoke" if args.smoke_test else f"ep{args.max_epochs}"
-    model_name = f"pusht5k_arm{args.arm}_l{args.levels}_{tag}"
-    subdir = f"pusht5k/{model_name}/seed{args.seed}"
+    model_name, subdir = resolve_run_identity(
+        dataset=args.dataset,
+        arm=args.arm,
+        levels=args.levels,
+        seed=args.seed,
+        max_epochs=args.max_epochs,
+        smoke_test=args.smoke_test,
+        max_steps=args.max_steps,
+        use_official_arm1a=args.use_official_arm1a,
+    )
     run_dir = hjepa_home / "ckpts" / subdir
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"=== JedaJEPA Push-T 5k Subset Experiment ({HF_PUSHT5K_REPO}) ===")
-    print(f"Arm {args.arm}: {arm_spec['label']} | L={args.levels} | devices={actual_devices} | smoke={args.smoke_test}")
+    dataset_label = (
+        f"Full Push-T ({HF_LEWM_PUSHT_REPO})"
+        if args.dataset == "pusht_full"
+        else f"Push-T 5k Subset ({HF_PUSHT5K_REPO})"
+    )
+    print(f"=== JedaJEPA {dataset_label} ===")
+    print(
+        f"Arm {args.arm}: {arm_spec['label']} | L={args.levels} | devices={actual_devices} "
+        f"| smoke={args.smoke_test} | official_arm1a={args.use_official_arm1a}"
+    )
 
-    # 1) Pre-run pytest gate BEFORE downloading 9.1 GiB dataset
+    # 1) Pre-run pytest gate BEFORE downloading datasets
     if not args.skip_tests:
         print("[gate] Running pytest suite (including 2-rank gloo DDP tests)...")
         subprocess.run(
@@ -634,17 +894,37 @@ def main() -> None:
             check=True,
         )
 
+    effective_skip_training = bool(args.skip_training or args.use_official_arm1a)
+
     # 2) Dataset download & verification
     if not args.skip_download:
-        prepare_pusht5k_data(
-            hjepa_home=hjepa_home,
-            python_exe=args.python_exe,
-            hf_token=hf_token,
-            val_only=args.skip_training,
-        )
+        data_cache = Path(args.data_cache_dir).expanduser() if args.data_cache_dir else None
+        if args.dataset == "pusht_full":
+            prepare_pusht_full_data(
+                hjepa_home=hjepa_home,
+                python_exe=args.python_exe,
+                hf_token=hf_token,
+                val_only=effective_skip_training,
+                data_cache_dir=data_cache,
+            )
+        else:
+            prepare_pusht5k_data(
+                hjepa_home=hjepa_home,
+                python_exe=args.python_exe,
+                hf_token=hf_token,
+                val_only=effective_skip_training,
+                data_cache_dir=data_cache,
+            )
 
-    # 3) Training
-    if args.skip_training:
+    # 3) Training or Official Arm 1a / Existing Checkpoint Load
+    if args.use_official_arm1a:
+        ckpt_path = download_official_hjepa_ckpt(
+            hjepa_home=hjepa_home,
+            levels=args.levels,
+            seed=args.seed,
+            hf_token=hf_token,
+        )
+    elif effective_skip_training:
         if args.resume_ckpt:
             ckpt_path = Path(args.resume_ckpt).expanduser()
         else:
@@ -664,6 +944,7 @@ def main() -> None:
             smoke_test=args.smoke_test,
             use_wandb=args.use_wandb,
             num_workers=args.num_workers,
+            max_steps=args.max_steps,
         )
         _run_pipe_safe(
             train_cmd,

@@ -398,3 +398,59 @@ def test_arm1b_ddp_uneven_valid_queue_and_legacy_checkpoint(tmp_path: Path):
     assert res["loss_finite"] is True
     assert res["q2_equal"] is True
     assert res["legacy_q2_equal"] is True
+
+
+def test_arm1b_sparse_kept_frame_encoding_reduces_vit_calls_and_matches_dense():
+    torch.manual_seed(31)
+    cfg = _make_tiny_hjepa_cfg(num_levels=3)
+    m_sparse, losses_sparse = create_world_model(cfg)
+    m_dense, losses_dense = create_world_model(cfg)
+    m_dense.load_state_dict(m_sparse.state_dict())
+    # Use eval() BN running stats so sparse and dense kept-frame passes are mathematically identical.
+    m_sparse.eval()
+    m_dense.eval()
+
+    B, T1 = 3, 13
+    batch = {
+        "pixels_level1": torch.randn(B, T1, 3, 28, 28),
+        "action_level1": torch.randn(B, T1, 10),
+        "valid_len": torch.tensor([6, 10, 13], dtype=torch.long),
+    }
+
+    encoded_frames: list[int] = []
+    orig_enc = m_sparse.get_level(1).encoder.encode_info
+
+    def _spy_encode(info, *args, **kwargs):
+        encoded_frames.append(int(info["pixels"].size(0) * info["pixels"].size(1)))
+        return orig_enc(info, *args, **kwargs)
+
+    m_sparse.get_level(1).encoder.encode_info = _spy_encode
+
+    # Fix crop starts across both runs by drawing identically seeded random numbers.
+    torch.manual_seed(999)
+    out_sparse = m_sparse.encode_hierarchical(batch, sparse_level1_encode=True)
+    assert len(encoded_frames) == 1
+    assert encoded_frames[0] < int(batch["valid_len"].sum().item())
+
+    torch.manual_seed(999)
+    out_dense = m_dense.encode_hierarchical(batch, sparse_level1_encode=False)
+
+    for lvl in (1, 2, 3):
+        assert torch.allclose(out_sparse[f"embed_{lvl}"], out_dense[f"embed_{lvl}"], atol=1e-5)
+
+    mod_sparse = SimpleNamespace(model=m_sparse, log_dict=lambda *a, **kw: None, **losses_sparse)
+    mod_dense = SimpleNamespace(model=m_dense, log_dict=lambda *a, **kw: None, **losses_dense)
+    torch.manual_seed(1234)
+    l_sparse = hjepa_forward(mod_sparse, batch, "fit", cfg, normalize_batch=lambda b: None)["loss"]
+    torch.manual_seed(1234)
+    l_dense = hjepa_forward(mod_dense, batch, "fit", cfg, normalize_batch=lambda b: None)["loss"]
+    assert abs(float((l_sparse - l_dense).item())) < 1e-5
+
+    l_sparse.backward()
+    l_dense.backward()
+    for (n1, p1), (n2, p2) in zip(m_sparse.named_parameters(), m_dense.named_parameters()):
+        if p1.grad is None and p2.grad is None:
+            continue
+        assert p1.grad is not None and p2.grad is not None, f"Grad presence mismatch at {n1}"
+        max_diff = float((p1.grad - p2.grad).abs().max().item())
+        assert max_diff < 1e-5, f"Grad mismatch at {n1}: {max_diff}"

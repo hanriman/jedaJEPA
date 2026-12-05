@@ -32,11 +32,9 @@ def should_enable_vit_grad_checkpointing(
     if not torch.cuda.is_available():
         return False
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-    if vram_gb < 24.0:
-        return True
-    if vram_gb < 40.0 and int(max_level1_frames) >= 25:
-        return True
-    return False
+    # Sparse-grad ViT bounds grad-tracked frames to <= 12 per clip, so 24 GB+ GPUs (L4/A100)
+    # run safely without ViT activation checkpointing; < 20 GB (15 GB T4 / 16 GB P100) keep it on.
+    return vram_gb < 20.0
 
 
 def create_hf_vit(

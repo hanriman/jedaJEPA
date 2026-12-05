@@ -18,8 +18,12 @@ from scripts.run_kaggle_pusht5k import (
     build_arm_spec,
     build_subprocess_env,
     build_train_command,
+    download_official_hjepa_ckpt,
     export_clean_results_zip,
+    prepare_pusht5k_data,
+    prepare_pusht_full_data,
     resolve_eval_out_dir,
+    resolve_run_identity,
 )
 from test_phase0_hardening import _make_synthetic_h5
 from test_phase3_planner import _build_populated_elastic_model
@@ -152,40 +156,253 @@ def test_kaggle_nccl_hygiene_and_clean_zip_export(tmp_path: Path, monkeypatch):
 
 
 def test_kaggle_notebook_valid_json_and_python_syntax():
-    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "kaggle_pusht5k_jedajepa.ipynb"
+    repo_root = Path(__file__).resolve().parents[1]
+    legacy_nb_path = repo_root / "notebooks" / "kaggle_pusht5k_jedajepa.ipynb"
+    assert not legacy_nb_path.exists()
+
+    nb_path = repo_root / "notebooks" / "kaggle" / "kaggle_pusht5k_jedajepa.ipynb"
     assert nb_path.exists()
     nb = json.loads(nb_path.read_text())
     assert nb["nbformat"] == 4
     code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
-    assert len(code_cells) == 7
+    assert len(code_cells) == 8
+    full_src = []
     for idx, cell in enumerate(code_cells):
         src = "".join(cell["source"])
+        full_src.append(src)
         compile(src, f"kaggle_notebook_cell_{idx}", "exec")
-        assert "cell_timer(" in src, f"Code cell {idx + 1} missing cell_timer("
+        if idx == 0:
+            assert "def cell_timer(" in src
+        else:
+            assert "cell_timer(" in src, f"Code cell {idx + 1} missing cell_timer("
 
-    # Cell 1 initializes notebook start timer and cell_timer helper.
+    joined = "\n".join(full_src)
+    assert "HF_TOKEN" not in joined
+    assert "PUSH_CKPT_TO_HF" not in joined
+    assert "--push-hf-repo" not in joined
+
+    # Cell 1 initializes notebook start timer and cell_timer helper; Cell 2 holds all editable config.
     cell1_src = "".join(code_cells[0]["source"])
+    cell2_src = "".join(code_cells[1]["source"])
     assert "NOTEBOOK_START_DT" in cell1_src
     assert "[NOTEBOOK START]" in cell1_src
+    assert "NUM_WORKERS = 2" in cell2_src
+    assert "DATASET =" in cell2_src
+    assert "USE_OFFICIAL_ARM1A =" in cell2_src
+    assert "KAPPA_SWEEP =" in cell2_src
 
-    # Cell 4 is the separate test/smoke cell; Cell 5 is the separate full training cell.
-    cell4_src = "".join(code_cells[3]["source"])
+    # Cell 5 is the separate test/smoke cell; Cell 6 is the separate full training/eval cell.
     cell5_src = "".join(code_cells[4]["source"])
-    assert "--smoke-test" in cell4_src
-    assert "RUN_FULL_TRAINING" in cell5_src
-    assert "--smoke-test" not in cell5_src
-
-    # Cell 6 handles KAPPA_SWEEP and forwards --smoke-test and --max-epochs.
     cell6_src = "".join(code_cells[5]["source"])
-    assert "--smoke-test" in cell6_src
-    assert "--max-epochs" in cell6_src
+    assert "--smoke-test" in cell5_src
+    assert "--dataset" in cell5_src
+    assert "RUN_FULL_TRAINING" in cell6_src
+    assert "--smoke-test" not in cell6_src
+    assert "--use-official-arm1a" in cell6_src
 
-    # Cell 7 exports the final clean .zip and prints notebook end/total elapsed timing.
+    # Cell 7 handles KAPPA_SWEEP and forwards --smoke-test and --max-epochs.
     cell7_src = "".join(code_cells[6]["source"])
-    assert "export_clean_results_zip" in cell7_src
-    assert ".zip" in cell7_src
-    assert "[NOTEBOOK END]" in cell7_src
-    assert "[NOTEBOOK TOTAL ELAPSED]" in cell7_src
+    assert "--smoke-test" in cell7_src
+    assert "--max-epochs" in cell7_src
+    assert "resolve_run_identity" in cell7_src
+
+    # Cell 8 exports the final clean .zip and prints notebook end/total elapsed timing.
+    cell8_src = "".join(code_cells[7]["source"])
+    assert "export_clean_results_zip" in cell8_src
+    assert "resolve_run_identity" in cell8_src
+    assert ".zip" in cell8_src
+    assert "[NOTEBOOK END]" in cell8_src
+    assert "[NOTEBOOK TOTAL ELAPSED]" in cell8_src
+
+
+def test_colab_notebook_valid_json_and_python_syntax():
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "colab" / "colab_pusht5k_jedajepa.ipynb"
+    assert nb_path.exists()
+    nb = json.loads(nb_path.read_text())
+    assert nb["nbformat"] == 4
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) == 8
+    full_src = []
+    for idx, cell in enumerate(code_cells):
+        src = "".join(cell["source"])
+        full_src.append(src)
+        compile(src, f"colab_notebook_cell_{idx}", "exec")
+        if idx == 0:
+            assert "def cell_timer(" in src
+        else:
+            assert "cell_timer(" in src, f"Colab code cell {idx + 1} missing cell_timer("
+
+    joined = "\n".join(full_src)
+    assert "HF_TOKEN" not in joined
+    assert "PUSH_CKPT_TO_HF" not in joined
+    assert "--push-hf-repo" not in joined
+    assert "--pcie-container" not in joined
+
+    cell1_src = "".join(code_cells[0]["source"])
+    assert "NOTEBOOK_START_TIME = time.time()" in cell1_src
+    assert "FRACTION_TRAIN_TIMES = {}" in cell1_src
+    assert "from google.colab import drive" in cell1_src
+    assert "[NOTEBOOK START]" in cell1_src
+
+    cell2_src = "".join(code_cells[1]["source"])
+    assert "Document/research/data" in cell2_src
+    assert "Document/research/jedaJEPA" in cell2_src
+    assert 'DATASET = "pusht_full"' in cell2_src
+    assert "USE_OFFICIAL_ARM1A =" in cell2_src
+    assert "NUM_WORKERS = 4" in cell2_src
+    assert "KAPPA_SWEEP =" in cell2_src
+
+    cell5_src = "".join(code_cells[4]["source"])
+    cell6_src = "".join(code_cells[5]["source"])
+    assert "--smoke-test" in cell5_src
+    assert "--dataset" in cell5_src
+    assert "--devices" in cell5_src and "1" in cell5_src
+    assert "RUN_FULL_TRAINING" in cell6_src
+    assert "--smoke-test" not in cell6_src
+    assert "--data-cache-dir" in cell6_src
+    assert "--use-official-arm1a" in cell6_src
+
+    cell7_src = "".join(code_cells[6]["source"])
+    assert "resolve_run_identity" in cell7_src
+
+    cell8_src = "".join(code_cells[7]["source"])
+    assert "export_clean_results_zip" in cell8_src
+    assert "resolve_run_identity" in cell8_src
+    assert "EXPORT_DIR" in cell8_src
+    assert "[NOTEBOOK END]" in cell8_src
+    assert "[NOTEBOOK TOTAL ELAPSED]" in cell8_src
+
+
+def test_full_pusht_and_official_arm1a_identity_and_data_prep(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    assert resolve_run_identity(
+        dataset="pusht5k", arm="3", levels=3, seed=42, max_epochs=5, smoke_test=False
+    ) == ("pusht5k_arm3_l3_ep5", "pusht5k/pusht5k_arm3_l3_ep5/seed42")
+    assert resolve_run_identity(
+        dataset="pusht_full", arm="3", levels=3, seed=42, max_epochs=4, smoke_test=False, max_steps=12000
+    ) == ("pusht_full_arm3_l3_steps12000", "pusht_full/pusht_full_arm3_l3_steps12000/seed42")
+    assert resolve_run_identity(
+        dataset="pusht_full", arm="1a", levels=3, seed=42, max_epochs=9, smoke_test=False, use_official_arm1a=True
+    ) == ("pusht_hjepa_l3", "pusht/pusht_hjepa_l3/seed42")
+
+    with pytest.raises(ValueError, match="only valid with --arm 1a"):
+        resolve_run_identity(
+            dataset="pusht_full", arm="3", levels=3, seed=42, max_epochs=4, smoke_test=False, use_official_arm1a=True
+        )
+    with pytest.raises(ValueError, match="requires --dataset pusht_full"):
+        resolve_run_identity(
+            dataset="pusht5k", arm="1a", levels=3, seed=42, max_epochs=5, smoke_test=False, use_official_arm1a=True
+        )
+
+    spec = build_arm_spec("3", 3)
+    cmd_steps = build_train_command(
+        python_exe="python", arm_spec=spec, subdir="s", model_name="m", seed=42,
+        max_epochs=4, actual_devices=1, pcie_container=False, smoke_test=False,
+        use_wandb=False, num_workers=4, max_steps=12000,
+    )
+    assert "+trainer.max_steps=12000" in cmd_steps
+    cmd_smoke = build_train_command(
+        python_exe="python", arm_spec=spec, subdir="s", model_name="m", seed=42,
+        max_epochs=4, actual_devices=1, pcie_container=False, smoke_test=True,
+        use_wandb=False, num_workers=4, max_steps=12000,
+    )
+    assert "+trainer.max_steps=12000" not in cmd_smoke
+
+    # Stage val_only pusht_full from local cache and verify train file is NOT required.
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _make_synthetic_h5(cache_dir / "pusht_expert_val.h5", ep_lengths=[20], img_size=28)
+    (cache_dir / "goal_offset_75_val.pt").write_bytes(b"eval_tasks")
+
+    eval_traj = H_JEPA_DIR / "assets" / "eval_trajs" / "pusht" / "goal_offset_75_val.pt"
+    restore_eval = not eval_traj.exists()
+
+    downloaded: list[tuple[str, str, str]] = []
+
+    def _fake_download(*, repo_id, repo_type, filename, local_dir, token=None):
+        downloaded.append((repo_id, repo_type, filename))
+        target = Path(local_dir) / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"mock_artifact")
+        return str(target)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(hf_hub_download=_fake_download))
+
+    try:
+        full_home = tmp_path / "full_home"
+        prepare_pusht_full_data(
+            hjepa_home=full_home,
+            python_exe=sys.executable,
+            val_only=True,
+            data_cache_dir=cache_dir,
+        )
+        assert (full_home / "pusht_expert_val.h5").exists()
+        assert not (full_home / "pusht_expert_train.h5").exists()
+        assert downloaded == []
+
+        ckpt = download_official_hjepa_ckpt(hjepa_home=full_home, levels=3, seed=42)
+        assert ckpt == full_home / "ckpts" / "pusht" / "pusht_hjepa_l3" / "seed42" / "pusht_hjepa_l3_object.ckpt"
+        assert ckpt.exists()
+        assert (ckpt.parent / "normalizer.pt").exists()
+        assert ("jepa-world-models/h-jepa", "model", "pusht/pusht_hjepa_l3/seed42/pusht_hjepa_l3_object.ckpt") in downloaded
+        assert ("jepa-world-models/h-jepa", "model", "pusht/pusht_hjepa_l3/seed42/normalizer.pt") in downloaded
+
+        # Guard against mixing pusht5k and pusht_full in the same hjepa_home directory.
+        mixed_home = tmp_path / "mixed_home"
+        mixed_home.mkdir()
+        (mixed_home / ".dataset_source").write_text("pusht5k\n")
+        (mixed_home / "pusht_expert_train.h5").write_bytes(b"5k")
+        with pytest.raises(RuntimeError, match="refusing to mix"):
+            prepare_pusht_full_data(
+                hjepa_home=mixed_home,
+                python_exe=sys.executable,
+                val_only=False,
+                data_cache_dir=cache_dir,
+            )
+    finally:
+        if restore_eval and eval_traj.exists():
+            eval_traj.unlink()
+
+
+def test_prepare_pusht5k_data_stages_from_local_cache_dir(tmp_path: Path, monkeypatch):
+    import hashlib
+    import sys
+    import types
+
+    cache_dir = tmp_path / "drive_data"
+    cache_dir.mkdir()
+    hjepa_home = tmp_path / "local_hjepa"
+
+    val_h5 = cache_dir / "pusht_expert_val.h5"
+    _make_synthetic_h5(val_h5, ep_lengths=[20], img_size=28)
+    val_sha = hashlib.sha256(val_h5.read_bytes()).hexdigest()
+    (cache_dir / "SHA256SUMS").write_text(f"{val_sha}  pusht_expert_val.h5\n")
+    (cache_dir / "goal_offset_75_val.pt").write_bytes(b"eval_tasks")
+
+    eval_traj = H_JEPA_DIR / "assets" / "eval_trajs" / "pusht" / "goal_offset_75_val.pt"
+    restore_eval = not eval_traj.exists()
+
+    def _forbidden_download(*args, **kwargs):
+        raise AssertionError("hf_hub_download must not be called when data_cache_dir has the files")
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(hf_hub_download=_forbidden_download))
+
+    try:
+        prepare_pusht5k_data(
+            hjepa_home=hjepa_home,
+            python_exe=sys.executable,
+            val_only=True,
+            verify_checksums=True,
+            data_cache_dir=cache_dir,
+        )
+        assert (hjepa_home / "pusht_expert_val.h5").exists()
+        assert (hjepa_home / "SHA256SUMS").exists()
+        assert eval_traj.exists()
+    finally:
+        if restore_eval and eval_traj.exists():
+            eval_traj.unlink()
 
 
 def test_kappa_sweep_and_receding_horizon_distinct_eval_dirs(tmp_path: Path):

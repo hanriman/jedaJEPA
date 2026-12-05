@@ -356,3 +356,107 @@ def test_level2_ema_normalization_fp16_nan_resilience_and_val_eta_stationarity()
     hjepa_forward(mod, batch, "val", cfg, normalize_batch=lambda b: None)
     hjepa_forward(mod, batch, "fit", cfg, normalize_batch=lambda b: None)
     assert calls == [0.0, 0.7]
+
+
+def test_two_pass_sparse_grad_vit_parity_and_eta_zero_surprise_skip():
+    torch.manual_seed(55)
+    # 1) Active eta > 0 at L=3: Pass 1 runs no_grad + eval BN, Pass 2 runs grad on <= 12 frames/clip,
+    #    and gradients match sparse_level1_encode=False under eval() BN.
+    cfg = _make_tiny_jedajepa_cfg(
+        num_levels=3, eta_target=0.7, eta_warmup_start=0, eta_warmup_end=0
+    )
+    m_sparse, losses_sparse = create_world_model(cfg)
+    m_dense, losses_dense = create_world_model(cfg)
+    m_dense.load_state_dict(m_sparse.state_dict())
+
+    B, T1 = 3, 25
+    batch = {
+        "pixels_level1": torch.randn(B, T1, 3, 28, 28),
+        "action_level1": torch.randn(B, T1, 10),
+        "valid_len": torch.tensor([12, 20, 25], dtype=torch.long),
+    }
+
+    # Verify Pass 1 in train() mode leaves encoder BN running stats untouched during Pass 1
+    # while Pass 2 updates BN strictly on kept frames.
+    m_sparse.train()
+    bn1 = m_sparse.get_level(1).encoder.projector.net[1]
+    mean_init = bn1.running_mean.clone()
+
+    vit_calls: list[tuple[bool, int]] = []
+    orig_enc = m_sparse.get_level(1).encoder.encode_info
+
+    def _spy_enc(info, *args, **kwargs):
+        vit_calls.append((torch.is_grad_enabled(), int(info["pixels"].size(0) * info["pixels"].size(1))))
+        return orig_enc(info, *args, **kwargs)
+
+    m_sparse.get_level(1).encoder.encode_info = _spy_enc
+    out_train = m_sparse.encode_hierarchical(batch, sparse_level1_encode=True, global_step=100)
+    assert len(vit_calls) == 2
+    assert vit_calls[0] == (False, int(batch["valid_len"].sum().item()))
+    assert vit_calls[1][0] is True
+    assert vit_calls[1][1] <= B * 12
+    assert vit_calls[1][1] < int(batch["valid_len"].sum().item())
+    assert not torch.equal(bn1.running_mean, mean_init)
+
+    # Exact mathematical & gradient parity under eval() BN with matched RNG state.
+    m_sparse.get_level(1).encoder.encode_info = orig_enc
+    m_sparse.eval()
+    m_dense.eval()
+    mod_sparse = SimpleNamespace(model=m_sparse, global_step=100, log_dict=lambda *a, **kw: None, **losses_sparse)
+    mod_dense = SimpleNamespace(model=m_dense, global_step=100, log_dict=lambda *a, **kw: None, **losses_dense)
+
+    torch.manual_seed(777)
+    l_sparse = hjepa_forward(mod_sparse, batch, "fit", cfg, normalize_batch=lambda b: None)["loss"]
+    torch.manual_seed(777)
+    l_dense = hjepa_forward(mod_dense, batch, "fit", cfg, normalize_batch=lambda b: None)["loss"]
+    assert abs(float((l_sparse - l_dense).item())) < 1e-5
+
+    l_sparse.backward()
+    l_dense.backward()
+    for (n1, p1), (n2, p2) in zip(m_sparse.named_parameters(), m_dense.named_parameters()):
+        if p1.grad is None and p2.grad is None:
+            continue
+        assert p1.grad is not None and p2.grad is not None, f"Grad presence mismatch at {n1}"
+        max_diff = float((p1.grad - p2.grad).abs().max().item())
+        assert max_diff < 1e-5, f"Grad mismatch at {n1}: {max_diff}"
+
+    # 2) Arm 2 (eta_target=0.0) & early Arm 3 warmup (step < eta_warmup_start - 100):
+    #    must skip compute_slow_surprise and run ViT ONLY ONCE on kept frames.
+    cfg_arm2 = _make_tiny_jedajepa_cfg(
+        num_levels=3, eta_target=0.0, eta_warmup_start=1000, eta_warmup_end=2500
+    )
+    m_arm2, _ = create_world_model(cfg_arm2)
+    m_arm2.train()
+    surprise_calls_arm2 = []
+    vit_calls_arm2 = []
+    m_arm2.compute_slow_surprise = lambda *a, **kw: surprise_calls_arm2.append(1)
+    orig_enc2 = m_arm2.get_level(1).encoder.encode_info
+    m_arm2.get_level(1).encoder.encode_info = lambda info, *a, **kw: (
+        vit_calls_arm2.append((torch.is_grad_enabled(), int(info["pixels"].size(0) * info["pixels"].size(1))))
+        or orig_enc2(info, *a, **kw)
+    )
+    m_arm2.encode_hierarchical(batch, sparse_level1_encode=True, global_step=5000)
+    assert surprise_calls_arm2 == []
+    assert len(vit_calls_arm2) == 1
+    assert vit_calls_arm2[0][0] is True
+    assert vit_calls_arm2[0][1] <= B * 12
+
+    cfg_arm3 = _make_tiny_jedajepa_cfg(
+        num_levels=3, eta_target=0.7, eta_warmup_start=1000, eta_warmup_end=2500
+    )
+    m_arm3, _ = create_world_model(cfg_arm3)
+    m_arm3.train()
+    surprise_calls_arm3 = []
+    orig_surp3 = m_arm3.compute_slow_surprise
+    m_arm3.compute_slow_surprise = lambda *a, **kw: (
+        surprise_calls_arm3.append(kw.get("level")) or orig_surp3(*a, **kw)
+    )
+    # Step 0 (< 900): skips surprise; Step 900 (>= eta_warmup_start - 100): warms up surprise EMAs.
+    m_arm3.encode_hierarchical(batch, sparse_level1_encode=True, global_step=0)
+    assert surprise_calls_arm3 == []
+    assert not bool(m_arm3.surprise_ema_init_l2[0].item())
+
+    m_arm3.encode_hierarchical(batch, sparse_level1_encode=True, global_step=900)
+    assert surprise_calls_arm3 == [2, 3]
+    assert bool(m_arm3.surprise_ema_init_l2[0].item())
+    assert bool(m_arm3.surprise_ema_init_l3.any().item())
